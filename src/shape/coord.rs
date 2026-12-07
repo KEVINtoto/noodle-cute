@@ -1,14 +1,21 @@
-//! Coordinate-index conversions (`crd2idx`, `idx2crd`), bounds checking (`in_bounds`),
-//! and colexicographical coordinate iteration (`coordinates`).
+//! Coordinate-index conversions (`crd2idx`, `idx2crd`, `crd2crd`), bounds checking
+//! (`in_bounds`, `elem_less`), and colexicographical coordinate iteration (`coordinates`).
 //!
 //! # Main Interfaces
 //!
-//! - [`CoordToIndex`] / [`coord_to_index`] / [`crd2idx`]: Maps natural, partial, or basis
+//! - [`IntegerCoordinate`]: Marker trait for complete integer coordinates (excluding `..`).
+//! - [`CoordToIndex`] / [`coord_to_index`] / [`crd2idx`]: Maps natural, [`F2`], or basis
 //!   coordinates to a 1D linear index in colexicographical order.
-//! - [`IndexToCoord`] / [`index_to_coord`] / [`idx2crd`]: Unpacks a 1D linear index or
-//!   basis coordinate into a natural coordinate matching a [`Shape`].
+//! - [`IndexToCoord`] / [`index_to_coord`] / [`idx2crd`]: Unpacks a 1D linear index (`Integer`
+//!   or [`F2`]), `..`, or basis coordinate into a natural coordinate matching a [`Shape`].
+//! - [`RowMajorIdx2Crd`] / [`row_major_idx2crd`]: Unpacks an unsigned [`uint`] index into a
+//!   natural coordinate in row-major (last-mode-fastest) order.
+//! - [`Crd2Crd`] / [`crd2crd`]: Converts a coordinate between two shapes (mode-by-mode when
+//!   ranks match, or via colexicographical `idx2crd(crd2idx(c, src), dst)` otherwise).
 //! - [`InBounds`] / [`in_bounds`]: Checks whether a coordinate satisfies $0 \le c_i < s_i$
 //!   at every shape leaf.
+//! - [`ElemLess`] / [`elem_less`]: Elementwise strict less-than comparison `a < b` for
+//!   tail-tile predication.
 //! - [`Coordinates`] / [`coordinates`]: Iterates over all natural coordinates of a shape.
 //!
 //! # Usage
@@ -30,25 +37,52 @@
 //!
 //! - Index unpacking uses floor division (`floor_divmod`), so negative linear indices wrap
 //!   modulo earlier modes and leave the final mode signed.
-//! - Empty shapes (`Nil`, `(Nil, Nil)`) are vacuously in bounds, whereas any zero extent
-//!   in `shape` yields `false` under [`in_bounds`].
+//! - [`in_bounds`] is always `true` for the full range `..` (even when matched against a zero
+//!   extent) and for any scalar, `F2`, or `Nil` coordinate against `Nil`. Other empty leaf sets
+//!   such as `(Nil, Nil)` are vacuously `true` (even for negative scalar indices). Otherwise,
+//!   any zero extent in `shape` yields `false` and non-`..` leaves check `0 <= c_i < s_i`.
+//! - [`row_major_idx2crd`] on a shape with a static zero extent is a compile-time error; a dynamic
+//!   zero or negative extent, or an index outside the domain, panics.
 
 use core::iter::FusedIterator;
 use core::ops::RangeFull;
 
+use crate::True;
 use crate::basis::{
     BasisCoeff, BasisCoeffAdd, BasisCoeffMul, BasisCombination, BasisPath, BasisTerm, BasisTuple,
     COEFF_IS_STATIC_ZERO, EQ_MODE, EmitBasisTerm, Mode, ModeEnd, SplitModePrefix,
 };
+use crate::f2::{
+    F2, F2_DIV_DISPATCH, F2DivModOp, F2Operand, F2Quotient, F2Remainder, F2Scalar, clmul,
+    clmul_maybe_overflows, f2_divmod,
+};
 use crate::integer::{
-    ArithFloorDivMod, FloorQuotient, FloorRemainder, INCREASE, Int, Integer, floor_divmod, ge, int,
-    lt,
+    ArithFloorDivMod, ArithMul, FloorQuotient, FloorRemainder, INCREASE, Int, Integer, Product,
+    floor_divmod, ge, int, lt, mul, mul_maybe_overflows, uint,
 };
 use crate::tuple::{FlatTuple, Item, Leaf, Nil, RepeatLike, Til, Tuple, TupleProduct, repeat_like};
 
 use super::{Shape, ShapeScalar};
 
-/// Converts natural coordinates into a 1D linear index.
+/// A complete integer coordinate for linear tensor access.
+///
+/// Accepts a scalar integer, `Nil`, or a hierarchical tuple of complete coordinates.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a complete integer coordinate",
+    note = "use integer coordinates for element access and `..` only for slicing"
+)]
+pub const trait IntegerCoordinate: [const] Item {}
+
+const impl<I: [const] Integer> IntegerCoordinate for I {}
+const impl IntegerCoordinate for Nil {}
+const impl<H, T> IntegerCoordinate for Til<H, T>
+where
+    H: [const] IntegerCoordinate,
+    T: [const] Tuple + [const] IntegerCoordinate,
+{
+}
+
+/// Converts natural, [`F2`], or basis coordinates into a 1D linear index.
 ///
 /// In CuTe, indexing follows **colexicographical ordering** (generalized column-major).
 /// For a coordinate $(c_0, c_1, \dots, c_{R-1})$ and a shape $(s_0, s_1, \dots, s_{R-1})$:
@@ -84,6 +118,14 @@ const impl CoordToIndex<Nil> for Nil {
 const impl<S: [const] Shape, I: [const] Integer> CoordToIndex<S> for I {
     type Output = I;
     fn coord_to_index(self, shape: &S) -> Self::Output {
+        let _ = shape.has_zero();
+        self
+    }
+}
+
+const impl<S: [const] Shape, V: [const] F2Scalar> CoordToIndex<S> for F2<V> {
+    type Output = Self;
+    fn coord_to_index(self, shape: &S) -> Self {
         let _ = shape.has_zero();
         self
     }
@@ -191,11 +233,13 @@ pub const fn crd2idx<C: [const] CoordToIndex<S>, S: Shape>(coord: C, shape: &S) 
     coord.coord_to_index(shape)
 }
 
-/// Converts a 1D linear index (or nested coordinate) into a natural coordinate.
+/// Converts a 1D linear index (or nested, [`F2`], `..`, or basis coordinate) into a natural coordinate.
 ///
 /// This performs the inverse mapping of [`CoordToIndex`]. For a shape $S = (s_0, s_1, \dots)$,
 /// the remainder modulo $s_0$ gives the coordinate in mode 0, while the quotient is
-/// recursively unpacked into the remaining modes.
+/// recursively unpacked into the remaining modes. [`F2`] indices unpack via polynomial
+/// Euclidean division ([`f2_divmod`]) and require carry-less prefix product agreement
+/// (`F2(pps) * F2(s) == pps * s`) at non-final leaves; `..` expands to `Int<0>` at every leaf.
 ///
 /// # Examples
 ///
@@ -348,6 +392,195 @@ where
     }
 }
 
+const fn static_prefix_no_carry<Pps: Integer, S: ShapeScalar>() -> bool {
+    match (Pps::STATIC_VALUE, S::STATIC_VALUE) {
+        (Some(p), Some(s)) => {
+            p >= 0
+                && s > 0
+                && matches!((mul_maybe_overflows(p, s), clmul_maybe_overflows(p, s)), (Some(integer), Some(binary)) if integer == binary)
+        }
+        _ => true,
+    }
+}
+
+const F2_PREFIX_NO_CARRY<Pps: Integer, S: ShapeScalar>: bool = static_prefix_no_carry::<Pps, S>();
+
+/// Accepts `OK` when the static carry-less and ordinary prefix products agree.
+#[doc(hidden)]
+pub const trait ValidF2PrefixProduct<const OK: bool> {}
+const impl ValidF2PrefixProduct<true> for True {}
+
+/// Colexicographical carry-less decomposition of an [`F2`] index across shape `S`,
+/// threading remaining [`F2`] quotient and running $\mathbb{Z}$ prefix product `Pps`.
+/// `IS_LAST` skips division at the final leaf.
+#[doc(hidden)]
+pub const trait F2IndexToCoordCarry<S: Shape, Pps: [const] Integer, const IS_LAST: bool>:
+    Copy
+{
+    type Output: Item;
+    type RemScalar: [const] F2Scalar;
+    type NextPps: [const] Integer;
+
+    fn f2_index_to_coord_carry(
+        self,
+        shape: &S,
+        pps: Pps,
+    ) -> (Self::Output, F2<Self::RemScalar>, Self::NextPps);
+}
+
+const impl<V: [const] F2Scalar, Pps: [const] Integer, const IS_LAST: bool>
+    F2IndexToCoordCarry<Nil, Pps, IS_LAST> for F2<V>
+{
+    type Output = Nil;
+    type RemScalar = V;
+    type NextPps = Pps;
+
+    fn f2_index_to_coord_carry(self, _: &Nil, pps: Pps) -> (Nil, F2<V>, Pps) {
+        (Nil, self, pps)
+    }
+}
+
+const impl<S: [const] ShapeScalar, V: [const] F2Scalar, Pps: [const] Integer>
+    F2IndexToCoordCarry<S, Pps, true> for F2<V>
+{
+    type Output = F2<V>;
+    type RemScalar = Int<0>;
+    type NextPps = Pps;
+
+    fn f2_index_to_coord_carry(self, shape: &S, pps: Pps) -> (F2<V>, F2<Int<0>>, Pps) {
+        let _ = shape.size();
+        (self, F2::new(Int), pps)
+    }
+}
+
+const impl<S, V, Pps> F2IndexToCoordCarry<S, Pps, false> for F2<V>
+where
+    S: [const] ShapeScalar + [const] F2Operand,
+    V: [const] F2Scalar,
+    Pps: [const] Integer + [const] ArithMul<Pps, S>,
+    True: [const] ValidF2PrefixProduct<{ F2_PREFIX_NO_CARRY::<Pps, S> }>,
+    F2<V>: [const] F2DivModOp<S, { F2_DIV_DISPATCH::<V, S> }>,
+{
+    type Output = F2Remainder<V, S>;
+    type RemScalar = <F2<V> as F2DivModOp<S, { F2_DIV_DISPATCH::<V, S> }>>::QuotScalar;
+    type NextPps = Product<Pps, S>;
+
+    fn f2_index_to_coord_carry(
+        self,
+        shape: &S,
+        pps: Pps,
+    ) -> (Self::Output, F2<Self::RemScalar>, Self::NextPps) {
+        let s_val = shape.size();
+        let next_pps = mul(pps, *shape);
+        let f2_prod = clmul(Integer::value(pps), s_val);
+        assert!(
+            f2_prod == Integer::value(next_pps),
+            "F2 idx2crd requires carry-less prefix product agreement (F2(pps) * F2(s) == pps * s)"
+        );
+        let (quot, rem): (F2Quotient<V, S>, F2Remainder<V, S>) = f2_divmod(self, *shape);
+        (rem, quot, next_pps)
+    }
+}
+
+const impl<SH, ST, V, Pps, const IS_LAST: bool> F2IndexToCoordCarry<Til<SH, ST>, Pps, IS_LAST>
+    for F2<V>
+where
+    SH: Shape,
+    ST: Tuple + Shape,
+    V: [const] F2Scalar,
+    Pps: [const] Integer,
+    F2<V>: [const] F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>,
+    F2<
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::RemScalar,
+    >: [const] F2IndexToCoordCarry<
+            ST,
+            <F2<V> as F2IndexToCoordCarry<
+                SH,
+                Pps,
+                { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> },
+            >>::NextPps,
+            IS_LAST,
+        >,
+    <F2<
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::RemScalar,
+    > as F2IndexToCoordCarry<
+        ST,
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::NextPps,
+        IS_LAST,
+    >>::Output: Tuple,
+{
+    type Output = Til<
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::Output,
+        <F2<
+            <F2<V> as F2IndexToCoordCarry<
+                SH,
+                Pps,
+                { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> },
+            >>::RemScalar,
+        > as F2IndexToCoordCarry<
+            ST,
+            <F2<V> as F2IndexToCoordCarry<
+                SH,
+                Pps,
+                { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> },
+            >>::NextPps,
+            IS_LAST,
+        >>::Output,
+    >;
+    type RemScalar = <F2<
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::RemScalar,
+    > as F2IndexToCoordCarry<
+        ST,
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::NextPps,
+        IS_LAST,
+    >>::RemScalar;
+    type NextPps = <F2<
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::RemScalar,
+    > as F2IndexToCoordCarry<
+        ST,
+        <F2<V> as F2IndexToCoordCarry<SH, Pps, { AND_BOOL::<IS_LAST, { HAS_NO_LEAVES::<ST> }> }>>::NextPps,
+        IS_LAST,
+    >>::NextPps;
+
+    fn f2_index_to_coord_carry(
+        self,
+        shape: &Til<SH, ST>,
+        pps: Pps,
+    ) -> (Self::Output, F2<Self::RemScalar>, Self::NextPps) {
+        let (head, rem, next_pps) = self.f2_index_to_coord_carry(&shape.0, pps);
+        let (tail, rem2, next_pps2) = rem.f2_index_to_coord_carry(&shape.1, next_pps);
+        (Til(head, tail), rem2, next_pps2)
+    }
+}
+
+const impl<V: [const] F2Scalar> IndexToCoord<Nil> for F2<V> {
+    type Output = Nil;
+    fn index_to_coord(self, _: &Nil) -> Nil {
+        Nil
+    }
+}
+
+const impl<S: [const] ShapeScalar, V: [const] F2Scalar> IndexToCoord<S> for F2<V> {
+    type Output = Self;
+    fn index_to_coord(self, shape: &S) -> Self {
+        let _ = shape.size();
+        self
+    }
+}
+
+const impl<SH, ST, V> IndexToCoord<Til<SH, ST>> for F2<V>
+where
+    SH: Shape,
+    ST: Tuple + Shape,
+    V: [const] F2Scalar,
+    F2<V>: [const] F2IndexToCoordCarry<Til<SH, ST>, Int<1>, true>,
+{
+    type Output = <F2<V> as F2IndexToCoordCarry<Til<SH, ST>, Int<1>, true>>::Output;
+    fn index_to_coord(self, shape: &Til<SH, ST>) -> Self::Output {
+        self.f2_index_to_coord_carry(shape, Int::<1>).0
+    }
+}
+
 /// Converts a 1D linear index into a natural coordinate for a shape.
 ///
 /// # Examples
@@ -380,6 +613,19 @@ pub const fn index_to_coord<I: [const] IndexToCoord<S>, S: Shape>(
 ///
 /// let s = int_tuple![3i32, (2i32, 3i32)];
 /// assert_eq!(idx2crd(7i32, &s), int_tuple![1i32, (0i32, 1i32)]);
+/// ```
+///
+/// Carrying prefix products in `idx2crd(F2, shape)` fail at compile time for static shapes.
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::f2::f2;
+/// use noodle_cute::int_tuple;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::shape::idx2crd;
+///
+/// let _ = idx2crd(f2(Int::<0b10110>), &int_tuple![Int::<3>, Int::<3>, Int::<3>]);
 /// ```
 pub const fn idx2crd<I: [const] IndexToCoord<S>, S: Shape>(index: I, shape: &S) -> I::Output {
     index.index_to_coord(shape)
@@ -574,6 +820,13 @@ const impl<C: [const] Integer, S: [const] ShapeScalar> LeavesInBounds<S> for C {
     }
 }
 
+const impl<V: [const] F2Scalar, S: [const] ShapeScalar> LeavesInBounds<S> for F2<V> {
+    fn leaves_in_bounds(&self, shape: &S) -> bool {
+        let extent = shape.size();
+        lt(self.value(), extent)
+    }
+}
+
 const impl<CH, CT, SH, ST> LeavesInBounds<Til<SH, ST>> for Til<CH, CT>
 where
     CH: [const] LeavesInBounds<SH>,
@@ -588,13 +841,23 @@ where
 
 const SHAPE_IS_STATIC_ZERO<S: Shape>: bool = S::STATIC_HAS_ZERO;
 
-/// Dispatches scalar `InBounds` for shape `S`: `STATIC_ZERO = true` short-circuits to `false` without dividing by 0.
+const fn scalar_index_in_bounds<I, S>(index: I, shape: &S) -> bool
+where
+    I: Copy + [const] IndexToCoord<S>,
+    S: [const] Shape,
+    I::Output: [const] LeavesInBounds<S>,
+{
+    !shape.has_zero() && index.index_to_coord(shape).leaves_in_bounds(shape)
+}
+
+/// Dispatches scalar `InBounds` for tuple shape `S`: `STATIC_ZERO = true` short-circuits to `false` without dividing by 0.
 #[doc(hidden)]
-pub const trait ScalarInBounds<S: Shape, const STATIC_ZERO: bool>: Integer {
+pub const trait ScalarInBounds<S: Shape, const STATIC_ZERO: bool>: F2Operand {
     fn scalar_in_bounds(self, shape: &S) -> bool;
 }
 
-const impl<I: [const] Integer, S: Shape> ScalarInBounds<S, true> for I {
+const impl<I: [const] F2Operand, S: Shape> ScalarInBounds<S, true> for I {
+    #[inline(always)]
     fn scalar_in_bounds(self, _: &S) -> bool {
         false
     }
@@ -602,16 +865,12 @@ const impl<I: [const] Integer, S: Shape> ScalarInBounds<S, true> for I {
 
 const impl<I, S> ScalarInBounds<S, false> for I
 where
-    I: [const] Integer + [const] IndexToCoord<S>,
+    I: [const] F2Operand + [const] IndexToCoord<S>,
     S: [const] Shape,
     I::Output: [const] LeavesInBounds<S>,
 {
     fn scalar_in_bounds(self, shape: &S) -> bool {
-        if shape.has_zero() {
-            false
-        } else {
-            self.index_to_coord(shape).leaves_in_bounds(shape)
-        }
+        scalar_index_in_bounds(self, shape)
     }
 }
 
@@ -724,25 +983,58 @@ where
 
 /// Tests whether `self` is an in-bounds coordinate of `shape` ($0 \le c_i < s_i$ at every leaf).
 ///
-/// Matches PyCuTe semantics: empty leaf sets (`Nil`, `(Nil, Nil)`, etc.) are vacuously `true`,
-/// while any zero leaf extent in `shape` yields `false`.
+/// Matches PyCuTe semantics: `..` is always `true` (even against a zero extent), and empty leaf
+/// sets (`Nil`, `(Nil, Nil)`, etc.) are vacuously `true`; otherwise any zero leaf extent in
+/// `shape` yields `false`.
 pub const trait InBounds<S: Shape>: Copy {
     /// Returns `true` iff `self` lies within `shape`.
     fn in_bounds(self, shape: &S) -> bool;
 }
 
+const impl<S: Shape> InBounds<S> for RangeFull {
+    #[inline(always)]
+    fn in_bounds(self, _: &S) -> bool {
+        true
+    }
+}
+
 const impl InBounds<Nil> for Nil {
+    #[inline(always)]
     fn in_bounds(self, _: &Nil) -> bool {
         true
     }
 }
 
-const impl<I, S> InBounds<S> for I
-where
-    S: Shape,
-    I: [const] ScalarInBounds<S, { SHAPE_IS_STATIC_ZERO::<S> }>,
-{
+const impl<I: [const] F2Operand> InBounds<Nil> for I {
+    #[inline(always)]
+    fn in_bounds(self, _: &Nil) -> bool {
+        true
+    }
+}
+
+const impl<C: [const] Integer, S: [const] ShapeScalar> InBounds<S> for C {
+    #[inline(always)]
     fn in_bounds(self, shape: &S) -> bool {
+        let extent = shape.size();
+        ge(self, Int::<0>) && lt(self, extent)
+    }
+}
+
+const impl<V: [const] F2Scalar, S: [const] ShapeScalar> InBounds<S> for F2<V> {
+    #[inline(always)]
+    fn in_bounds(self, shape: &S) -> bool {
+        let extent = shape.size();
+        lt(self.value(), extent)
+    }
+}
+
+const impl<I, SH, ST> InBounds<Til<SH, ST>> for I
+where
+    SH: Shape,
+    ST: Tuple + Shape,
+    I: [const] ScalarInBounds<Til<SH, ST>, { SHAPE_IS_STATIC_ZERO::<Til<SH, ST>> }>,
+{
+    fn in_bounds(self, shape: &Til<SH, ST>) -> bool {
         self.scalar_in_bounds(shape)
     }
 }
@@ -785,8 +1077,10 @@ where
 
 /// Tests whether coordinate `coord` is in bounds for `shape`.
 ///
-/// Any zero extent in `shape` yields `false`, negative coordinates yield `false`,
-/// and scalar or basis coordinates are decomposed with [`idx2crd`] first.
+/// `..` is always in bounds (even against a zero extent), and empty leaf sets such as `Nil` or
+/// `(Nil, Nil)` are vacuously in bounds (even for negative scalar indices). Otherwise any zero
+/// extent in `shape` yields `false`, negative coordinates yield `false`, and scalar, [`F2`], or
+/// basis coordinates are decomposed with [`idx2crd`] first.
 pub const fn in_bounds<C: [const] InBounds<S>, S: Shape>(coord: C, shape: &S) -> bool {
     coord.in_bounds(shape)
 }
@@ -835,3 +1129,323 @@ where
 
 impl<S: Shape> ExactSizeIterator for Coordinates<S> where int: IndexToCoord<S> {}
 impl<S: Shape> FusedIterator for Coordinates<S> where int: IndexToCoord<S> {}
+
+// ------------------------------------------------------------------
+// Coordinate-to-coordinate conversion: Crd2Crd / crd2crd
+// ------------------------------------------------------------------
+
+/// Compile-time check whether two shapes have equal top-level rank.
+#[doc(hidden)]
+pub const SAME_RANK<S: Item, D: Item>: bool = S::RANK == D::RANK;
+
+/// Dispatches tuple-to-tuple [`Crd2Crd`] between rank-matched mode-wise conversion
+/// (`SAME = true`) and flat colexicographical repack (`SAME = false`).
+#[doc(hidden)]
+pub const trait Crd2CrdTuple<S: Shape, D: Shape, const SAME: bool>: Copy {
+    type Output: Copy;
+    fn crd2crd_tuple(self, src: &S, dst: &D) -> Self::Output;
+}
+
+const impl<CH, CT, SH, ST, DH, DT> Crd2CrdTuple<Til<SH, ST>, Til<DH, DT>, true> for Til<CH, CT>
+where
+    CH: [const] Crd2Crd<SH, DH>,
+    CT: [const] Crd2Crd<ST, DT>,
+    SH: Shape,
+    ST: Tuple + Shape,
+    DH: Shape,
+    DT: Tuple + Shape,
+{
+    type Output = Til<CH::Output, CT::Output>;
+
+    fn crd2crd_tuple(self, src: &Til<SH, ST>, dst: &Til<DH, DT>) -> Self::Output {
+        Til(
+            self.0.crd2crd(&src.0, &dst.0),
+            self.1.crd2crd(&src.1, &dst.1),
+        )
+    }
+}
+
+const impl<CH, CT, SH, ST, DH, DT> Crd2CrdTuple<Til<SH, ST>, Til<DH, DT>, false> for Til<CH, CT>
+where
+    CH: Copy,
+    CT: Copy,
+    SH: Shape,
+    ST: Tuple + Shape,
+    DH: Shape,
+    DT: Tuple + Shape,
+    Self: [const] CoordToIndex<Til<SH, ST>>,
+    <Self as CoordToIndex<Til<SH, ST>>>::Output: [const] IndexToCoord<Til<DH, DT>>,
+{
+    type Output =
+        <<Self as CoordToIndex<Til<SH, ST>>>::Output as IndexToCoord<Til<DH, DT>>>::Output;
+
+    fn crd2crd_tuple(self, src: &Til<SH, ST>, dst: &Til<DH, DT>) -> Self::Output {
+        self.coord_to_index(src).index_to_coord(dst)
+    }
+}
+
+/// Converts a coordinate from shape `S` into shape `D` (CuTe `crd2crd(c, src, dst)`).
+///
+/// - Scalar integer coordinates unpack into `D` via [`idx2crd`].
+/// - Tuple coordinates converting into a scalar shape pack via [`crd2idx`].
+/// - Tuple-to-tuple conversions recurse mode-by-mode when `S::RANK == D::RANK`, and
+///   repack via `idx2crd(crd2idx(c, src), dst)` when ranks differ.
+///
+/// # Examples
+///
+/// ```
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::int_tuple;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::shape::crd2crd;
+///
+/// let src = int_tuple![Int::<2>, Int::<6>];
+/// let dst = int_tuple![Int::<2>, (Int::<2>, Int::<3>)];
+/// assert_eq!(
+///     crd2crd(int_tuple![1i32, 5i32], &src, &dst),
+///     int_tuple![1i32, (1i32, 2i32)]
+/// );
+/// assert_eq!(
+///     crd2crd(int_tuple![1i32, (1i32, 2i32)], &dst, &int_tuple![Int::<1>, Int::<1>]),
+///     int_tuple![1i32, 5i32]
+/// );
+/// ```
+pub const trait Crd2Crd<S: Shape, D: Shape>: Copy {
+    /// Resulting coordinate type in shape `D`.
+    type Output: Copy;
+    /// Converts `self` from `src` to `dst`.
+    fn crd2crd(self, src: &S, dst: &D) -> Self::Output;
+}
+
+const impl<C, S, D> Crd2Crd<S, D> for C
+where
+    C: [const] Integer + [const] IndexToCoord<D>,
+    S: Shape,
+    D: Shape,
+{
+    type Output = C::Output;
+
+    fn crd2crd(self, _: &S, dst: &D) -> Self::Output {
+        self.index_to_coord(dst)
+    }
+}
+
+const impl Crd2Crd<Nil, Nil> for Nil {
+    type Output = Nil;
+
+    fn crd2crd(self, _: &Nil, _: &Nil) -> Nil {
+        Nil
+    }
+}
+
+macro_rules! impl_crd2crd_tuple_to_scalar {
+    ([$($g:tt)*] $D:ty) => {
+        const impl<CH, CT, SH, ST, $($g)*> Crd2Crd<Til<SH, ST>, $D> for Til<CH, CT>
+        where
+            CH: Copy,
+            CT: Copy,
+            SH: Shape,
+            ST: Tuple + Shape,
+            $D: Shape,
+            Self: [const] CoordToIndex<Til<SH, ST>>,
+        {
+            type Output = <Self as CoordToIndex<Til<SH, ST>>>::Output;
+
+            fn crd2crd(self, src: &Til<SH, ST>, _: &$D) -> Self::Output {
+                self.coord_to_index(src)
+            }
+        }
+    };
+}
+
+impl_crd2crd_tuple_to_scalar!([] int);
+impl_crd2crd_tuple_to_scalar!([const N: int] Int<N>);
+
+const impl<CH, CT, SH, ST, DH, DT> Crd2Crd<Til<SH, ST>, Til<DH, DT>> for Til<CH, CT>
+where
+    CH: Copy,
+    CT: Copy,
+    SH: Shape,
+    ST: Tuple + Shape,
+    DH: Shape,
+    DT: Tuple + Shape,
+    Self: [const] Crd2CrdTuple<Til<SH, ST>, Til<DH, DT>, { SAME_RANK::<Til<SH, ST>, Til<DH, DT>> }>,
+{
+    type Output = <Self as Crd2CrdTuple<
+        Til<SH, ST>,
+        Til<DH, DT>,
+        { SAME_RANK::<Til<SH, ST>, Til<DH, DT>> },
+    >>::Output;
+
+    fn crd2crd(self, src: &Til<SH, ST>, dst: &Til<DH, DT>) -> Self::Output {
+        self.crd2crd_tuple(src, dst)
+    }
+}
+
+/// Converts `coord` from shape `src` to shape `dst` (CuTe `crd2crd`).
+pub const fn crd2crd<C: [const] Crd2Crd<S, D>, S: Shape, D: Shape>(
+    coord: C,
+    src: &S,
+    dst: &D,
+) -> C::Output {
+    coord.crd2crd(src, dst)
+}
+
+// ------------------------------------------------------------------
+// Elementwise strict comparison: ElemLess / elem_less
+// ------------------------------------------------------------------
+
+/// Elementwise "all strictly less than" comparison (CuTe `elem_less(a, b)`).
+///
+/// Integers compare with `<`. Tuples compare mode by mode; modes of `a` beyond the rank
+/// of `b` return `false`, while extra modes of `b` are ignored.
+///
+/// # Examples
+///
+/// ```
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::int_tuple;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::shape::elem_less;
+///
+/// let extent = int_tuple![Int::<4>, (Int::<2>, 3i32)];
+/// assert!(elem_less(&int_tuple![3i32, (1i32, 2i32)], &extent));
+/// assert!(!elem_less(&int_tuple![3i32, (1i32, 3i32)], &extent));
+/// ```
+pub const trait ElemLess<R>: Copy {
+    /// Returns `true` iff every coordinate leaf in `self` is strictly less than its counterpart in `rhs`.
+    fn elem_less(&self, rhs: &R) -> bool;
+}
+
+const impl<A: [const] Integer, B: [const] Integer> ElemLess<B> for A {
+    fn elem_less(&self, rhs: &B) -> bool {
+        lt(*self, *rhs)
+    }
+}
+
+const impl ElemLess<Nil> for Nil {
+    fn elem_less(&self, _: &Nil) -> bool {
+        true
+    }
+}
+
+const impl<BH: Copy, BT: Copy> ElemLess<Til<BH, BT>> for Nil {
+    fn elem_less(&self, _: &Til<BH, BT>) -> bool {
+        true
+    }
+}
+
+const impl<AH: Copy, AT: Copy> ElemLess<Nil> for Til<AH, AT> {
+    fn elem_less(&self, _: &Nil) -> bool {
+        false
+    }
+}
+
+const impl<AH, AT, BH, BT> ElemLess<Til<BH, BT>> for Til<AH, AT>
+where
+    AH: [const] ElemLess<BH>,
+    AT: [const] ElemLess<BT>,
+    BH: Copy,
+    BT: Copy,
+{
+    fn elem_less(&self, rhs: &Til<BH, BT>) -> bool {
+        self.0.elem_less(&rhs.0) && self.1.elem_less(&rhs.1)
+    }
+}
+
+/// Returns `true` iff every mode of `a` is strictly less than the corresponding mode of `b`.
+pub const fn elem_less<A: [const] ElemLess<B>, B>(a: &A, b: &B) -> bool {
+    a.elem_less(b)
+}
+
+/// Row-major (last-mode-fastest) flat-index to natural coordinate decomposition for [`Shape`]s.
+///
+/// Complements CuTe's colexicographic [`idx2crd`] when mapping a flat thread or element index in
+/// row-major order onto a multi-dimensional [`Tensor`](crate::tensor::Tensor).
+pub const trait RowMajorIdx2Crd: [const] Shape {
+    /// Natural coordinate type matching `Self`'s structure.
+    type Coord: [const] IntegerCoordinate;
+
+    /// Returns the coordinate at `idx`, panicking outside the shape's domain.
+    fn row_major_coord(&self, idx: uint) -> Self::Coord;
+}
+
+mod row_major {
+    use super::*;
+
+    /// Decomposes the index right to left, carrying the quotient to the next leaf.
+    #[doc(hidden)]
+    pub const trait Decompose: [const] Shape {
+        type Coord: [const] IntegerCoordinate;
+        fn decompose(&self, idx: &mut uint) -> Self::Coord;
+    }
+
+    const impl Decompose for Nil {
+        type Coord = Nil;
+
+        fn decompose(&self, _: &mut uint) -> Nil {
+            Nil
+        }
+    }
+
+    const impl<S: [const] ShapeScalar> Decompose for S {
+        type Coord = int;
+
+        fn decompose(&self, idx: &mut uint) -> int {
+            let extent = self.size() as uint;
+            let coord = *idx % extent;
+            *idx /= extent;
+            coord as int
+        }
+    }
+
+    const impl<H, T> Decompose for Til<H, T>
+    where
+        H: [const] Decompose,
+        T: [const] Tuple + [const] Decompose,
+        T::Coord: [const] Tuple,
+    {
+        type Coord = Til<H::Coord, T::Coord>;
+
+        fn decompose(&self, idx: &mut uint) -> Self::Coord {
+            let tail = self.1.decompose(idx);
+            Til(self.0.decompose(idx), tail)
+        }
+    }
+}
+
+const impl<S: [const] row_major::Decompose> RowMajorIdx2Crd for S {
+    type Coord = S::Coord;
+
+    #[inline(always)]
+    fn row_major_coord(&self, mut idx: uint) -> Self::Coord {
+        const { assert!(!S::STATIC_HAS_ZERO, "row-major index into empty shape") };
+        let coord = self.decompose(&mut idx);
+        assert!(idx == 0, "coordinate is outside the layout domain");
+        coord
+    }
+}
+
+/// Converts an unsigned row-major index to signed natural coordinates, last mode fastest.
+/// Panics for a dynamic zero or negative extent, or an index outside the domain; a shape with a
+/// static zero extent fails at compile time.
+///
+/// ```compile_fail,E0308
+/// use noodle_cute::shape::row_major_idx2crd;
+/// let _ = row_major_idx2crd(-1i32, &4i32);
+/// ```
+///
+/// ```compile_fail,E0080
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::shape::row_major_idx2crd;
+/// let _ = row_major_idx2crd(0u32, &Int::<0>);
+/// ```
+#[track_caller]
+#[inline(always)]
+pub const fn row_major_idx2crd<S: [const] RowMajorIdx2Crd>(idx: uint, shape: &S) -> S::Coord {
+    shape.row_major_coord(idx)
+}

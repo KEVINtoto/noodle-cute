@@ -15,7 +15,7 @@
 //!   [`Tensor`], or hierarchical tuple (`Shape`, `Stride`, `Tiler`, coordinate, or scalar
 //!   leaf), checking profile congruence at compile time.
 //! - [`einfold!`](crate::einfold!): Convenience macro expanding
-//!   `einfold!("in -> out", value)` to `einfold::<{ parse_einfold("in -> out") }>(value)`.
+//!   `einfold!("in -> out", value)` to `einfold::<{ parse_einfold("in -> out") }, _>(value)`.
 //!
 //! # Usage
 //!
@@ -110,11 +110,11 @@ use core::marker::ConstParamTy;
 use core::ops::RangeFull;
 
 use crate::basis::{BasisCombination, BasisTerm, BasisTuple};
+use crate::f2::F2;
 use crate::integer::{INCREASE, Int, int};
 use crate::layout::{Layout, MakeLayout};
 use crate::shape::Shape;
 use crate::stride::Stride;
-use crate::swizzle::F2;
 use crate::tensor::Tensor;
 use crate::tuple::{
     Get, GetOutput, Item, LeafProfile, MakeNodeFunctor, MakeTuple, Nil, NilProfile, Til, Tuple,
@@ -505,39 +505,62 @@ pub const MODES_DONE<const IDX: int, const RANK: int>: bool = IDX >= RANK;
 // Compile-time input profile congruence validation
 // ------------------------------------------------------------------
 
-/// Validates that a single input node at `POS` (with tag `KIND`) coarsens profile `Self`.
+/// Concrete marker type used to dispatch internal `einfold` helper traits without
+/// blanket `impl<T> ... for T` implementations, avoiding trait-solver blowup during
+/// `rustdoc` blanket-impl synthesis.
 #[doc(hidden)]
-pub const trait CheckInputNode<const SPEC: EinfoldSpec, const POS: int, const KIND: ModeTokenKind> {}
+pub struct EinfoldEval;
+
+/// Validates that a single input node at `POS` (with tag `KIND`) coarsens profile `P`.
+#[doc(hidden)]
+pub const trait CheckInputNode<
+    P,
+    const SPEC: EinfoldSpec,
+    const POS: int,
+    const KIND: ModeTokenKind,
+>
+{
+}
 
 const impl<P, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputNode<SPEC, POS, { ModeTokenKind::Leaf }> for P
+    CheckInputNode<P, SPEC, POS, { ModeTokenKind::Leaf }> for EinfoldEval
 {
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputNode<SPEC, POS, { ModeTokenKind::Open }> for TupleProfile<H, T>
+    CheckInputNode<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Open }> for EinfoldEval
 where
-    TupleProfile<H, T>:
-        CheckInputGroup<SPEC, { INCREASE::<POS> }, { IN_KIND::<SPEC, { INCREASE::<POS> }> }>,
+    EinfoldEval: CheckInputGroup<
+            TupleProfile<H, T>,
+            SPEC,
+            { INCREASE::<POS> },
+            { IN_KIND::<SPEC, { INCREASE::<POS> }> },
+        >,
 {
 }
 
-/// Validates a nested input group (exact length match until `Close`) against profile `Self`.
+/// Validates a nested input group (exact length match until `Close`) against profile `P`.
 #[doc(hidden)]
-pub const trait CheckInputGroup<const SPEC: EinfoldSpec, const POS: int, const KIND: ModeTokenKind>
+pub const trait CheckInputGroup<
+    P,
+    const SPEC: EinfoldSpec,
+    const POS: int,
+    const KIND: ModeTokenKind,
+>
 {
 }
 
 const impl<const SPEC: EinfoldSpec, const POS: int>
-    CheckInputGroup<SPEC, POS, { ModeTokenKind::Close }> for NilProfile
+    CheckInputGroup<NilProfile, SPEC, POS, { ModeTokenKind::Close }> for EinfoldEval
 {
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputGroup<SPEC, POS, { ModeTokenKind::Leaf }> for TupleProfile<H, T>
+    CheckInputGroup<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Leaf }> for EinfoldEval
 where
-    H: CheckInputNode<SPEC, POS, { ModeTokenKind::Leaf }>,
-    T: CheckInputGroup<
+    EinfoldEval: CheckInputNode<H, SPEC, POS, { ModeTokenKind::Leaf }>
+        + CheckInputGroup<
+            T,
             SPEC,
             { IN_NEXT::<SPEC, POS> },
             { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> },
@@ -546,10 +569,11 @@ where
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputGroup<SPEC, POS, { ModeTokenKind::Open }> for TupleProfile<H, T>
+    CheckInputGroup<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Open }> for EinfoldEval
 where
-    H: CheckInputNode<SPEC, POS, { ModeTokenKind::Open }>,
-    T: CheckInputGroup<
+    EinfoldEval: CheckInputNode<H, SPEC, POS, { ModeTokenKind::Open }>
+        + CheckInputGroup<
+            T,
             SPEC,
             { IN_NEXT::<SPEC, POS> },
             { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> },
@@ -559,43 +583,57 @@ where
 
 /// Validates top-level input modes (permitting unnamed trailing passthrough modes at `Close`).
 #[doc(hidden)]
-pub const trait CheckInputTop<const SPEC: EinfoldSpec, const POS: int, const KIND: ModeTokenKind> {}
+pub const trait CheckInputTop<P, const SPEC: EinfoldSpec, const POS: int, const KIND: ModeTokenKind>
+{
+}
 
 const impl<const SPEC: EinfoldSpec, const POS: int>
-    CheckInputTop<SPEC, POS, { ModeTokenKind::Close }> for NilProfile
+    CheckInputTop<NilProfile, SPEC, POS, { ModeTokenKind::Close }> for EinfoldEval
 {
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputTop<SPEC, POS, { ModeTokenKind::Close }> for TupleProfile<H, T>
+    CheckInputTop<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Close }> for EinfoldEval
 {
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputTop<SPEC, POS, { ModeTokenKind::Leaf }> for TupleProfile<H, T>
+    CheckInputTop<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Leaf }> for EinfoldEval
 where
-    H: CheckInputNode<SPEC, POS, { ModeTokenKind::Leaf }>,
-    T: CheckInputTop<SPEC, { IN_NEXT::<SPEC, POS> }, { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> }>,
+    EinfoldEval: CheckInputNode<H, SPEC, POS, { ModeTokenKind::Leaf }>
+        + CheckInputTop<
+            T,
+            SPEC,
+            { IN_NEXT::<SPEC, POS> },
+            { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> },
+        >,
 {
 }
 
 const impl<H, T, const SPEC: EinfoldSpec, const POS: int>
-    CheckInputTop<SPEC, POS, { ModeTokenKind::Open }> for TupleProfile<H, T>
+    CheckInputTop<TupleProfile<H, T>, SPEC, POS, { ModeTokenKind::Open }> for EinfoldEval
 where
-    H: CheckInputNode<SPEC, POS, { ModeTokenKind::Open }>,
-    T: CheckInputTop<SPEC, { IN_NEXT::<SPEC, POS> }, { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> }>,
+    EinfoldEval: CheckInputNode<H, SPEC, POS, { ModeTokenKind::Open }>
+        + CheckInputTop<
+            T,
+            SPEC,
+            { IN_NEXT::<SPEC, POS> },
+            { IN_KIND::<SPEC, { IN_NEXT::<SPEC, POS> }> },
+        >,
 {
 }
 
 /// Root input profile validator: lone name (`IS_TUPLE == false`) matches any profile;
 /// tuple input (`IS_TUPLE == true`) requires a `TupleProfile` whose prefix matches `in_tokens`.
 #[doc(hidden)]
-pub const trait CheckEinfoldInput<const SPEC: EinfoldSpec, const IS_TUPLE: bool> {}
+pub const trait CheckEinfoldInput<P, const SPEC: EinfoldSpec, const IS_TUPLE: bool> {}
 
-const impl<P, const SPEC: EinfoldSpec> CheckEinfoldInput<SPEC, false> for P {}
+const impl<P, const SPEC: EinfoldSpec> CheckEinfoldInput<P, SPEC, false> for EinfoldEval {}
 
-const impl<H, T, const SPEC: EinfoldSpec> CheckEinfoldInput<SPEC, true> for TupleProfile<H, T> where
-    TupleProfile<H, T>: CheckInputTop<SPEC, 1, { IN_KIND::<SPEC, 1> }>
+const impl<H, T, const SPEC: EinfoldSpec> CheckEinfoldInput<TupleProfile<H, T>, SPEC, true>
+    for EinfoldEval
+where
+    EinfoldEval: CheckInputTop<TupleProfile<H, T>, SPEC, 1, { IN_KIND::<SPEC, 1> }>,
 {
 }
 
@@ -606,72 +644,81 @@ const impl<H, T, const SPEC: EinfoldSpec> CheckEinfoldInput<SPEC, true> for Tupl
 /// Extracts the sub-mode at `SPEC.leaf_paths[LEAF][DEPTH..]` via recursive [`Get`].
 #[doc(hidden)]
 pub const trait ExtractLeafPath<
+    T: Copy,
     const SPEC: EinfoldSpec,
     const LEAF: int,
     const DEPTH: int,
     const DONE: bool,
->: Copy
+>
 {
     type Output: Copy;
-    fn extract_leaf_path(&self) -> Self::Output;
+    fn extract_leaf_path(input: &T) -> Self::Output;
 }
 
 const impl<T: Copy, const SPEC: EinfoldSpec, const LEAF: int, const DEPTH: int>
-    ExtractLeafPath<SPEC, LEAF, DEPTH, true> for T
+    ExtractLeafPath<T, SPEC, LEAF, DEPTH, true> for EinfoldEval
 {
     type Output = T;
 
-    fn extract_leaf_path(&self) -> T {
-        *self
+    fn extract_leaf_path(input: &T) -> T {
+        *input
     }
 }
 
 const impl<T, const SPEC: EinfoldSpec, const LEAF: int, const DEPTH: int>
-    ExtractLeafPath<SPEC, LEAF, DEPTH, false> for T
+    ExtractLeafPath<T, SPEC, LEAF, DEPTH, false> for EinfoldEval
 where
     T: Copy + [const] Get<{ LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>,
-    GetOutput<T, { LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>: [const] ExtractLeafPath<
+    EinfoldEval: [const] ExtractLeafPath<
+            GetOutput<T, { LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>,
             SPEC,
             LEAF,
             { INCREASE::<DEPTH> },
             { LEAF_AT_END::<SPEC, LEAF, { INCREASE::<DEPTH> }> },
         >,
 {
-    type Output = <GetOutput<T, { LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }> as ExtractLeafPath<
+    type Output = <EinfoldEval as ExtractLeafPath<
+        GetOutput<T, { LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>,
         SPEC,
         LEAF,
         { INCREASE::<DEPTH> },
         { LEAF_AT_END::<SPEC, LEAF, { INCREASE::<DEPTH> }> },
     >>::Output;
 
-    fn extract_leaf_path(&self) -> Self::Output {
-        let next = Get::<{ LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>::get(self);
-        next.extract_leaf_path()
+    fn extract_leaf_path(input: &T) -> Self::Output {
+        let next = Get::<{ LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>::get(input);
+        <EinfoldEval as ExtractLeafPath<
+            GetOutput<T, { LEAF_PATH_STEP::<SPEC, LEAF, DEPTH> }>,
+            SPEC,
+            LEAF,
+            { INCREASE::<DEPTH> },
+            { LEAF_AT_END::<SPEC, LEAF, { INCREASE::<DEPTH> }> },
+        >>::extract_leaf_path(&next)
     }
 }
 
 /// Collects unnamed top-level passthrough modes `IDX..RANK` into a tuple chain.
 #[doc(hidden)]
-pub const trait CollectModesFrom<const IDX: int, const RANK: int, const DONE: bool>:
-    Copy
-{
+pub const trait CollectModesFrom<T: Copy, const IDX: int, const RANK: int, const DONE: bool> {
     type Output: [const] Tuple;
-    fn collect_modes_from(&self) -> Self::Output;
+    fn collect_modes_from(input: &T) -> Self::Output;
 }
 
-const impl<T: Copy, const IDX: int, const RANK: int> CollectModesFrom<IDX, RANK, true> for T {
+const impl<T: Copy, const IDX: int, const RANK: int> CollectModesFrom<T, IDX, RANK, true>
+    for EinfoldEval
+{
     type Output = Nil;
 
-    fn collect_modes_from(&self) -> Nil {
+    fn collect_modes_from(_: &T) -> Nil {
         Nil
     }
 }
 
-const impl<T, const IDX: int, const RANK: int> CollectModesFrom<IDX, RANK, false> for T
+const impl<T, const IDX: int, const RANK: int> CollectModesFrom<T, IDX, RANK, false> for EinfoldEval
 where
-    T: Copy
-        + [const] Get<IDX>
-        + [const] CollectModesFrom<
+    T: Copy + [const] Get<IDX>,
+    EinfoldEval: [const] CollectModesFrom<
+            T,
             { INCREASE::<IDX> },
             RANK,
             { MODES_DONE::<{ INCREASE::<IDX> }, RANK> },
@@ -679,15 +726,24 @@ where
 {
     type Output = Til<
         GetOutput<T, IDX>,
-        <T as CollectModesFrom<
+        <EinfoldEval as CollectModesFrom<
+            T,
             { INCREASE::<IDX> },
             RANK,
             { MODES_DONE::<{ INCREASE::<IDX> }, RANK> },
         >>::Output,
     >;
 
-    fn collect_modes_from(&self) -> Self::Output {
-        Til(Get::<IDX>::get(self), self.collect_modes_from())
+    fn collect_modes_from(input: &T) -> Self::Output {
+        Til(
+            Get::<IDX>::get(input),
+            <EinfoldEval as CollectModesFrom<
+                T,
+                { INCREASE::<IDX> },
+                RANK,
+                { MODES_DONE::<{ INCREASE::<IDX> }, RANK> },
+            >>::collect_modes_from(input),
+        )
     }
 }
 
@@ -695,47 +751,50 @@ where
 /// appending `Tail` at the end and rebuilding nested groups with `Make`.
 #[doc(hidden)]
 pub const trait EvalOutList<
+    T: Copy,
     const SPEC: EinfoldSpec,
     const POS: int,
     const KIND: ModeTokenKind,
     Make,
     Tail: Copy,
->: Copy
+>
 {
     type Output: Copy;
-    fn eval_out_list(&self, make: &Make, tail: Tail) -> Self::Output;
+    fn eval_out_list(input: &T, make: &Make, tail: Tail) -> Self::Output;
 }
 
 const impl<T: Copy, const SPEC: EinfoldSpec, const POS: int, Make, Tail: Copy>
-    EvalOutList<SPEC, POS, { ModeTokenKind::Close }, Make, Tail> for T
+    EvalOutList<T, SPEC, POS, { ModeTokenKind::Close }, Make, Tail> for EinfoldEval
 {
     type Output = Tail;
 
-    fn eval_out_list(&self, _: &Make, tail: Tail) -> Tail {
+    fn eval_out_list(_: &T, _: &Make, tail: Tail) -> Tail {
         tail
     }
 }
 
 const impl<T: Copy, const SPEC: EinfoldSpec, const POS: int, Make, Tail: Copy>
-    EvalOutList<SPEC, POS, { ModeTokenKind::End }, Make, Tail> for T
+    EvalOutList<T, SPEC, POS, { ModeTokenKind::End }, Make, Tail> for EinfoldEval
 {
     type Output = Tail;
 
-    fn eval_out_list(&self, _: &Make, tail: Tail) -> Tail {
+    fn eval_out_list(_: &T, _: &Make, tail: Tail) -> Tail {
         tail
     }
 }
 
 const impl<T, const SPEC: EinfoldSpec, const POS: int, Make, Tail: Copy>
-    EvalOutList<SPEC, POS, { ModeTokenKind::Leaf }, Make, Tail> for T
+    EvalOutList<T, SPEC, POS, { ModeTokenKind::Leaf }, Make, Tail> for EinfoldEval
 where
-    T: Copy
-        + [const] ExtractLeafPath<
+    T: Copy,
+    EinfoldEval: [const] ExtractLeafPath<
+            T,
             SPEC,
             { OUT_LEAF::<SPEC, POS> },
             0,
             { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, POS> }, 0> },
         > + [const] EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
@@ -744,13 +803,15 @@ where
         >,
 {
     type Output = Til<
-        <T as ExtractLeafPath<
+        <EinfoldEval as ExtractLeafPath<
+            T,
             SPEC,
             { OUT_LEAF::<SPEC, POS> },
             0,
             { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, POS> }, 0> },
         >>::Output,
-        <T as EvalOutList<
+        <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
@@ -759,35 +820,39 @@ where
         >>::Output,
     >;
 
-    fn eval_out_list(&self, make: &Make, tail: Tail) -> Self::Output {
-        let head = <T as ExtractLeafPath<
+    fn eval_out_list(input: &T, make: &Make, tail: Tail) -> Self::Output {
+        let head = <EinfoldEval as ExtractLeafPath<
+            T,
             SPEC,
             { OUT_LEAF::<SPEC, POS> },
             0,
             { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, POS> }, 0> },
-        >>::extract_leaf_path(self);
-        let rest = <T as EvalOutList<
+        >>::extract_leaf_path(input);
+        let rest = <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
             Make,
             Tail,
-        >>::eval_out_list(self, make, tail);
+        >>::eval_out_list(input, make, tail);
         Til(head, rest)
     }
 }
 
 const impl<T, const SPEC: EinfoldSpec, const POS: int, Make, Tail: Copy>
-    EvalOutList<SPEC, POS, { ModeTokenKind::Open }, Make, Tail> for T
+    EvalOutList<T, SPEC, POS, { ModeTokenKind::Open }, Make, Tail> for EinfoldEval
 where
-    T: Copy
-        + [const] EvalOutList<
+    T: Copy,
+    EinfoldEval: [const] EvalOutList<
+            T,
             SPEC,
             { INCREASE::<POS> },
             { OUT_KIND::<SPEC, { INCREASE::<POS> }> },
             Make,
             Nil,
         > + [const] EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
@@ -795,7 +860,8 @@ where
             Tail,
         >,
     Make: [const] MakeNodeFunctor<
-        <T as EvalOutList<
+        <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { INCREASE::<POS> },
             { OUT_KIND::<SPEC, { INCREASE::<POS> }> },
@@ -807,7 +873,8 @@ where
 {
     type Output = Til<
         Make::Output,
-        <T as EvalOutList<
+        <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
@@ -816,22 +883,24 @@ where
         >>::Output,
     >;
 
-    fn eval_out_list(&self, make: &Make, tail: Tail) -> Self::Output {
-        let children = <T as EvalOutList<
+    fn eval_out_list(input: &T, make: &Make, tail: Tail) -> Self::Output {
+        let children = <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { INCREASE::<POS> },
             { OUT_KIND::<SPEC, { INCREASE::<POS> }> },
             Make,
             Nil,
-        >>::eval_out_list(self, make, Nil);
+        >>::eval_out_list(input, make, Nil);
         let head = make.make(children);
-        let rest = <T as EvalOutList<
+        let rest = <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             { OUT_NEXT::<SPEC, POS> },
             { OUT_KIND::<SPEC, { OUT_NEXT::<SPEC, POS> }> },
             Make,
             Tail,
-        >>::eval_out_list(self, make, tail);
+        >>::eval_out_list(input, make, tail);
         Til(head, rest)
     }
 }
@@ -839,65 +908,78 @@ where
 /// Top-level output builder dispatching on `(OUT_TUPLE, HAS_PASS)`.
 #[doc(hidden)]
 pub const trait EvalEinfoldRoot<
+    T: Copy,
     const SPEC: EinfoldSpec,
     const RANK: int,
     const OUT_TUPLE: bool,
     const HAS_PASS: bool,
     Make,
->: Copy
+>
 {
     type Output: Copy;
-    fn eval_einfold_root(&self, make: &Make) -> Self::Output;
+    fn eval_einfold_root(input: &T, make: &Make) -> Self::Output;
 }
 
 // Single output leaf, no passthrough -> return leaf directly (unwrapped).
 const impl<T, const SPEC: EinfoldSpec, const RANK: int, Make>
-    EvalEinfoldRoot<SPEC, RANK, false, false, Make> for T
+    EvalEinfoldRoot<T, SPEC, RANK, false, false, Make> for EinfoldEval
 where
-    T: Copy
-        + [const] ExtractLeafPath<
+    T: Copy,
+    EinfoldEval: [const] ExtractLeafPath<
+            T,
             SPEC,
             { OUT_LEAF::<SPEC, 0> },
             0,
             { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
         >,
 {
-    type Output = <T as ExtractLeafPath<
+    type Output = <EinfoldEval as ExtractLeafPath<
+        T,
         SPEC,
         { OUT_LEAF::<SPEC, 0> },
         0,
         { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
     >>::Output;
 
-    fn eval_einfold_root(&self, _: &Make) -> Self::Output {
-        self.extract_leaf_path()
+    fn eval_einfold_root(input: &T, _: &Make) -> Self::Output {
+        <EinfoldEval as ExtractLeafPath<
+            T,
+            SPEC,
+            { OUT_LEAF::<SPEC, 0> },
+            0,
+            { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
+        >>::extract_leaf_path(input)
     }
 }
 
 // Single output leaf with passthrough -> wrap output leaf and append passthrough modes.
 const impl<T, const SPEC: EinfoldSpec, const RANK: int, Make>
-    EvalEinfoldRoot<SPEC, RANK, false, true, Make> for T
+    EvalEinfoldRoot<T, SPEC, RANK, false, true, Make> for EinfoldEval
 where
-    T: Copy
-        + [const] ExtractLeafPath<
+    T: Copy,
+    EinfoldEval: [const] ExtractLeafPath<
+            T,
             SPEC,
             { OUT_LEAF::<SPEC, 0> },
             0,
             { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
         > + [const] CollectModesFrom<
+            T,
             { IN_RANK::<SPEC> },
             RANK,
             { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
         >,
     Make: [const] MakeNodeFunctor<
         Til<
-            <T as ExtractLeafPath<
+            <EinfoldEval as ExtractLeafPath<
+                T,
                 SPEC,
                 { OUT_LEAF::<SPEC, 0> },
                 0,
                 { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
             >>::Output,
-            <T as CollectModesFrom<
+            <EinfoldEval as CollectModesFrom<
+                T,
                 { IN_RANK::<SPEC> },
                 RANK,
                 { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
@@ -908,57 +990,81 @@ where
 {
     type Output = Make::Output;
 
-    fn eval_einfold_root(&self, make: &Make) -> Self::Output {
-        let head = self.extract_leaf_path();
-        let passthrough = self.collect_modes_from();
+    fn eval_einfold_root(input: &T, make: &Make) -> Self::Output {
+        let head = <EinfoldEval as ExtractLeafPath<
+            T,
+            SPEC,
+            { OUT_LEAF::<SPEC, 0> },
+            0,
+            { LEAF_AT_END::<SPEC, { OUT_LEAF::<SPEC, 0> }, 0> },
+        >>::extract_leaf_path(input);
+        let passthrough = <EinfoldEval as CollectModesFrom<
+            T,
+            { IN_RANK::<SPEC> },
+            RANK,
+            { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
+        >>::collect_modes_from(input);
         make.make(Til(head, passthrough))
     }
 }
 
 // Tuple output, no passthrough.
 const impl<T, const SPEC: EinfoldSpec, const RANK: int, Make>
-    EvalEinfoldRoot<SPEC, RANK, true, false, Make> for T
+    EvalEinfoldRoot<T, SPEC, RANK, true, false, Make> for EinfoldEval
 where
-    T: Copy + [const] EvalOutList<SPEC, 1, { OUT_KIND::<SPEC, 1> }, Make, Nil>,
+    T: Copy,
+    EinfoldEval: [const] EvalOutList<T, SPEC, 1, { OUT_KIND::<SPEC, 1> }, Make, Nil>,
     Make: [const] MakeNodeFunctor<
-        <T as EvalOutList<SPEC, 1, { OUT_KIND::<SPEC, 1> }, Make, Nil>>::Output,
+        <EinfoldEval as EvalOutList<T, SPEC, 1, { OUT_KIND::<SPEC, 1> }, Make, Nil>>::Output,
     >,
     Make::Output: Copy,
 {
     type Output = Make::Output;
 
-    fn eval_einfold_root(&self, make: &Make) -> Self::Output {
-        make.make(self.eval_out_list(make, Nil))
+    fn eval_einfold_root(input: &T, make: &Make) -> Self::Output {
+        make.make(<EinfoldEval as EvalOutList<
+            T,
+            SPEC,
+            1,
+            { OUT_KIND::<SPEC, 1> },
+            Make,
+            Nil,
+        >>::eval_out_list(input, make, Nil))
     }
 }
 
 // Tuple output with passthrough suffix appended to outermost mode tuple.
 const impl<T, const SPEC: EinfoldSpec, const RANK: int, Make>
-    EvalEinfoldRoot<SPEC, RANK, true, true, Make> for T
+    EvalEinfoldRoot<T, SPEC, RANK, true, true, Make> for EinfoldEval
 where
-    T: Copy
-        + [const] CollectModesFrom<
+    T: Copy,
+    EinfoldEval: [const] CollectModesFrom<
+            T,
             { IN_RANK::<SPEC> },
             RANK,
             { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
         > + [const] EvalOutList<
+            T,
             SPEC,
             1,
             { OUT_KIND::<SPEC, 1> },
             Make,
-            <T as CollectModesFrom<
+            <EinfoldEval as CollectModesFrom<
+                T,
                 { IN_RANK::<SPEC> },
                 RANK,
                 { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
             >>::Output,
         >,
     Make: [const] MakeNodeFunctor<
-        <T as EvalOutList<
+        <EinfoldEval as EvalOutList<
+            T,
             SPEC,
             1,
             { OUT_KIND::<SPEC, 1> },
             Make,
-            <T as CollectModesFrom<
+            <EinfoldEval as CollectModesFrom<
+                T,
                 { IN_RANK::<SPEC> },
                 RANK,
                 { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
@@ -969,9 +1075,26 @@ where
 {
     type Output = Make::Output;
 
-    fn eval_einfold_root(&self, make: &Make) -> Self::Output {
-        let passthrough = self.collect_modes_from();
-        make.make(self.eval_out_list(make, passthrough))
+    fn eval_einfold_root(input: &T, make: &Make) -> Self::Output {
+        let passthrough = <EinfoldEval as CollectModesFrom<
+            T,
+            { IN_RANK::<SPEC> },
+            RANK,
+            { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
+        >>::collect_modes_from(input);
+        make.make(<EinfoldEval as EvalOutList<
+            T,
+            SPEC,
+            1,
+            { OUT_KIND::<SPEC, 1> },
+            Make,
+            <EinfoldEval as CollectModesFrom<
+                T,
+                { IN_RANK::<SPEC> },
+                RANK,
+                { MODES_DONE::<{ IN_RANK::<SPEC> }, RANK> },
+            >>::Output,
+        >>::eval_out_list(input, make, passthrough))
     }
 }
 
@@ -1013,8 +1136,9 @@ const impl<S, D, const SPEC: EinfoldSpec> Einfold<SPEC> for Layout<S, D>
 where
     S: Shape,
     D: Stride<S>,
-    S::Profile: CheckEinfoldInput<SPEC, { IN_IS_TUPLE::<SPEC> }>,
-    Self: [const] EvalEinfoldRoot<
+    EinfoldEval: CheckEinfoldInput<S::Profile, SPEC, { IN_IS_TUPLE::<SPEC> }>
+        + [const] EvalEinfoldRoot<
+            Self,
             SPEC,
             { S::RANK },
             { OUT_IS_TUPLE::<SPEC> },
@@ -1022,7 +1146,8 @@ where
             MakeLayout,
         >,
 {
-    type Output = <Self as EvalEinfoldRoot<
+    type Output = <EinfoldEval as EvalEinfoldRoot<
+        Self,
         SPEC,
         { S::RANK },
         { OUT_IS_TUPLE::<SPEC> },
@@ -1031,7 +1156,14 @@ where
     >>::Output;
 
     fn einfold(self) -> Self::Output {
-        self.eval_einfold_root(&MakeLayout)
+        <EinfoldEval as EvalEinfoldRoot<
+            Self,
+            SPEC,
+            { S::RANK },
+            { OUT_IS_TUPLE::<SPEC> },
+            { HAS_PASSTHROUGH::<SPEC, { S::RANK }> },
+            MakeLayout,
+        >>::eval_einfold_root(&self, &MakeLayout)
     }
 }
 
@@ -1041,8 +1173,9 @@ const impl<H, T, const SPEC: EinfoldSpec> Einfold<SPEC> for Til<H, T>
 where
     H: [const] Item,
     T: [const] Tuple,
-    TupleProfile<H::Profile, T::Profile>: CheckEinfoldInput<SPEC, { IN_IS_TUPLE::<SPEC> }>,
-    Self: [const] EvalEinfoldRoot<
+    EinfoldEval: CheckEinfoldInput<TupleProfile<H::Profile, T::Profile>, SPEC, { IN_IS_TUPLE::<SPEC> }>
+        + [const] EvalEinfoldRoot<
+            Self,
             SPEC,
             { ITEM_RANK::<Self> },
             { OUT_IS_TUPLE::<SPEC> },
@@ -1050,7 +1183,8 @@ where
             MakeTuple,
         >,
 {
-    type Output = <Self as EvalEinfoldRoot<
+    type Output = <EinfoldEval as EvalEinfoldRoot<
+        Self,
         SPEC,
         { ITEM_RANK::<Self> },
         { OUT_IS_TUPLE::<SPEC> },
@@ -1059,14 +1193,22 @@ where
     >>::Output;
 
     fn einfold(self) -> Self::Output {
-        self.eval_einfold_root(&MakeTuple)
+        <EinfoldEval as EvalEinfoldRoot<
+            Self,
+            SPEC,
+            { ITEM_RANK::<Self> },
+            { OUT_IS_TUPLE::<SPEC> },
+            { HAS_PASSTHROUGH::<SPEC, { ITEM_RANK::<Self> }> },
+            MakeTuple,
+        >>::eval_einfold_root(&self, &MakeTuple)
     }
 }
 
 const impl<const SPEC: EinfoldSpec> Einfold<SPEC> for Nil
 where
-    NilProfile: CheckEinfoldInput<SPEC, { IN_IS_TUPLE::<SPEC> }>,
-    Self: [const] EvalEinfoldRoot<
+    EinfoldEval: CheckEinfoldInput<NilProfile, SPEC, { IN_IS_TUPLE::<SPEC> }>
+        + [const] EvalEinfoldRoot<
+            Self,
             SPEC,
             0,
             { OUT_IS_TUPLE::<SPEC> },
@@ -1074,7 +1216,8 @@ where
             MakeTuple,
         >,
 {
-    type Output = <Self as EvalEinfoldRoot<
+    type Output = <EinfoldEval as EvalEinfoldRoot<
+        Self,
         SPEC,
         0,
         { OUT_IS_TUPLE::<SPEC> },
@@ -1083,7 +1226,14 @@ where
     >>::Output;
 
     fn einfold(self) -> Self::Output {
-        self.eval_einfold_root(&MakeTuple)
+        <EinfoldEval as EvalEinfoldRoot<
+            Self,
+            SPEC,
+            0,
+            { OUT_IS_TUPLE::<SPEC> },
+            { HAS_PASSTHROUGH::<SPEC, 0> },
+            MakeTuple,
+        >>::eval_einfold_root(&self, &MakeTuple)
     }
 }
 
@@ -1092,8 +1242,9 @@ macro_rules! impl_einfold_leaf {
         const impl<$($g)* const SPEC: EinfoldSpec> Einfold<SPEC> for $T
         where
             $($($w)*,)?
-            LeafProfile: CheckEinfoldInput<SPEC, { IN_IS_TUPLE::<SPEC> }>,
-            Self: [const] EvalEinfoldRoot<
+            EinfoldEval: CheckEinfoldInput<LeafProfile, SPEC, { IN_IS_TUPLE::<SPEC> }>
+                + [const] EvalEinfoldRoot<
+                    Self,
                     SPEC,
                     1,
                     { OUT_IS_TUPLE::<SPEC> },
@@ -1101,7 +1252,8 @@ macro_rules! impl_einfold_leaf {
                     MakeTuple,
                 >,
         {
-            type Output = <Self as EvalEinfoldRoot<
+            type Output = <EinfoldEval as EvalEinfoldRoot<
+                Self,
                 SPEC,
                 1,
                 { OUT_IS_TUPLE::<SPEC> },
@@ -1110,7 +1262,14 @@ macro_rules! impl_einfold_leaf {
             >>::Output;
 
             fn einfold(self) -> Self::Output {
-                self.eval_einfold_root(&MakeTuple)
+                <EinfoldEval as EvalEinfoldRoot<
+                    Self,
+                    SPEC,
+                    1,
+                    { OUT_IS_TUPLE::<SPEC> },
+                    { HAS_PASSTHROUGH::<SPEC, 1> },
+                    MakeTuple,
+                >>::eval_einfold_root(&self, &MakeTuple)
             }
         }
     };

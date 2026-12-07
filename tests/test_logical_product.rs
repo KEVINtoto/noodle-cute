@@ -1325,3 +1325,79 @@ fn test_blocked_product_panics_on_dynamic_overflow() {
 fn test_raked_product_panics_on_dynamic_overflow() {
     let _ = raked_product(Layout::new(Int::<3>, Int::<1>), Layout::new(4i32, int::MAX));
 }
+
+#[test]
+fn test_logical_product_two_leaf_mixed_and_dynamic() {
+    let tile_static = Layout::new(Int::<2>, Int::<1>);
+    let tile_dyn = Layout::new(2i32, 1i32);
+
+    // Contiguous two-leaf mixed & full dynamic: (64, 32):(1, 64) ⊗ 2:1
+    let mixed = Layout::new(int_tuple![Int::<64>, 32i32], int_tuple![Int::<1>, 64i32]);
+    let dynamic = Layout::new(int_tuple![64i32, 32i32], int_tuple![1i32, 64i32]);
+    for prod in [
+        postcondition_logical_product!(mixed, tile_static),
+        postcondition_logical_product!(mixed, tile_dyn),
+    ] {
+        assert_eq!(prod.size(), 4096);
+        for i in 0..4096 {
+            assert_eq!(prod(i), i);
+        }
+        assert_eq!(prod.get::<1>()(2), 4096);
+    }
+    for prod in [
+        postcondition_logical_product!(dynamic, tile_static),
+        postcondition_logical_product!(dynamic, tile_dyn),
+    ] {
+        assert_eq!(prod.size(), 4096);
+        for i in 0..4096 {
+            assert_eq!(prod(i), i);
+        }
+        assert_eq!(prod.get::<1>()(2), 4096);
+    }
+
+    // Gapped two-leaf mixed & dynamic: (64, 32):(1, 128) -> complement (2, 1):(64, 4096)
+    let gapped_mixed = Layout::new(int_tuple![Int::<64>, 32i32], int_tuple![Int::<1>, 128i32]);
+    let gapped_dyn = Layout::new(int_tuple![64i32, 32i32], int_tuple![1i32, 128i32]);
+    let p_gap2_m = postcondition_logical_product!(gapped_mixed, tile_static).get::<1>();
+    let p_gap2_d = postcondition_logical_product!(gapped_dyn, tile_static).get::<1>();
+    assert_eq!((p_gap2_m(0), p_gap2_m(1), p_gap2_m(2)), (0, 64, 128));
+    assert_eq!((p_gap2_d(0), p_gap2_d(1), p_gap2_d(2)), (0, 64, 128));
+
+    let tile_4 = Layout::new(Int::<4>, Int::<1>);
+    let p_gap4_m = postcondition_logical_product!(gapped_mixed, tile_4).get::<1>();
+    let p_gap4_d = postcondition_logical_product!(gapped_dyn, tile_4).get::<1>();
+    assert_eq!(
+        (p_gap4_m(0), p_gap4_m(1), p_gap4_m(2), p_gap4_m(3)),
+        (0, 64, 4096, 4160)
+    );
+    assert_eq!(
+        (p_gap4_d(0), p_gap4_d(1), p_gap4_d(2), p_gap4_d(3)),
+        (0, 64, 4096, 4160)
+    );
+
+    // Non-dividing dynamic gap (gap = 3, target extent = 4) panics at runtime
+    let gapped_3 = Layout::new(int_tuple![Int::<64>, 32i32], int_tuple![Int::<1>, 192i32]);
+    assert!(std::panic::catch_unwind(|| logical_product(gapped_3, tile_4)).is_err());
+
+    // Blocked & raked product on two-leaf mixed & dynamic layouts
+    let grid = Layout::new(
+        int_tuple![Int::<2>, Int::<3>],
+        int_tuple![Int::<1>, Int::<2>],
+    );
+    let bp_m = postcondition_blocked_product!(mixed, grid);
+    let bp_d = postcondition_blocked_product!(dynamic, grid);
+    let rp_m = postcondition_raked_product!(mixed, grid);
+    let rp_d = postcondition_raked_product!(dynamic, grid);
+    assert_eq!(bp_m.size(), 2048 * 6);
+    assert_eq!(bp_d.size(), 2048 * 6);
+    assert_eq!(rp_m.size(), 2048 * 6);
+    assert_eq!(rp_d.size(), 2048 * 6);
+    assert_eq!(
+        bp_m(int_tuple![(3, 1), (5, 2)]),
+        bp_d(int_tuple![(3, 1), (5, 2)])
+    );
+    assert_eq!(
+        rp_m(int_tuple![(1, 3), (2, 5)]),
+        rp_d(int_tuple![(1, 3), (2, 5)])
+    );
+}

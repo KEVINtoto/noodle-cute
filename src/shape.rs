@@ -8,15 +8,16 @@
 //! # Core Concepts & Submodules
 //!
 //! - **Shape abstraction ([`Shape`], [`ShapeScalar`], [`ShapeTuple`])**: Exposes
-//!   [`size`](Shape::size) (the total product of extents) and [`has_zero`](Shape::has_zero).
+//!   [`size`](Shape::size) (`STATIC_SIZE`), [`has_zero`](Shape::has_zero)
+//!   (`STATIC_HAS_ZERO`), and [`is_non_negative`](Shape::is_non_negative).
 //!   The empty shape [`Nil`] has size 1.
 //! - [`mod@compatible`]: Partial-order coarsening ([`Compatible`], [`compatible()`]) and
 //!   lattice join/meet operations ([`CommonRefinement`], [`common_refinement`],
 //!   [`CommonCoarsening`], [`common_coarsening`]).
 //! - [`mod@coord`]: Colexicographical conversions between natural coordinates and 1D linear
-//!   indices ([`CoordToIndex`], [`crd2idx`], [`IndexToCoord`], [`idx2crd`]), bounds
-//!   checking ([`InBounds`], [`in_bounds`]), and coordinate iteration ([`Coordinates`],
-//!   [`coordinates`]).
+//!   indices ([`CoordToIndex`], [`crd2idx`], [`IndexToCoord`], [`idx2crd`]), row-major
+//!   index unpacking ([`row_major_idx2crd`]), bounds checking ([`InBounds`], [`in_bounds`]),
+//!   and coordinate iteration ([`Coordinates`], [`coordinates`]).
 //!
 //! # Examples
 //!
@@ -59,7 +60,8 @@
 //!
 //! - Negative dynamic [`int`] extents panic at runtime when queried.
 
-use crate::integer::{IS_NON_NEG, IS_ZERO, Int, Integer, int, mul};
+use crate::True;
+use crate::integer::{IS_NON_NEG, IS_ZERO, Int, Integer, int, is_pow2, mul, mul_maybe_overflows};
 use crate::tuple::{FlatTuple, Item, Leaf, Nil, Til, Tuple};
 
 pub mod compatible;
@@ -69,9 +71,14 @@ pub use compatible::*;
 pub use coord::*;
 
 /// Compile-time guard restricting static shape extents to non-negative values (`VALID == true`).
+#[diagnostic::on_unimplemented(
+    message = "static shape extent must be non-negative",
+    label = "negative static extent in shape",
+    note = "Int<N> shape extents must satisfy N >= 0"
+)]
 #[doc(hidden)]
 pub const trait ValidShapeExtent<const VALID: bool> {}
-const impl ValidShapeExtent<true> for () {}
+const impl ValidShapeExtent<true> for True {}
 
 /// A non-negative extent or a nested tuple of non-negative extents.
 ///
@@ -96,8 +103,15 @@ const impl ValidShapeExtent<true> for () {}
 /// let s = int_tuple![Int::<2>, (3i32, Int::<5>)];
 /// assert_eq!(s.size(), 30);
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid layout shape",
+    label = "expected a valid shape",
+    note = "use non-negative Int<N>, runtime int (i32), Nil, or nested tuples of shapes"
+)]
 pub const trait Shape: [const] Item {
-    /// Compile-time total size when all leaf extents are static and fit in [`int`].
+    /// Compile-time total size: `Some(0)` as soon as any part is statically zero (absorbing even
+    /// dynamic siblings), otherwise the product when all leaves are static, else `None`.
+    /// A static product overflowing [`int`] is a compile-time error.
     const STATIC_SIZE: Option<int> = None;
 
     /// `true` iff any leaf extent is statically known to be zero.
@@ -113,6 +127,11 @@ pub const trait Shape: [const] Item {
     ///
     /// Panics if any dynamic extent is negative.
     fn has_zero(&self) -> bool;
+
+    /// Returns `true` iff every leaf extent in this shape is `>= 0` (never panics).
+    ///
+    /// Static [`Int<N>`] extents are already guaranteed non-negative by [`Shape`] and fold to `true`.
+    fn is_non_negative(&self) -> bool;
 }
 
 const impl Shape for Nil {
@@ -124,6 +143,10 @@ const impl Shape for Nil {
     fn has_zero(&self) -> bool {
         false
     }
+    #[inline(always)]
+    fn is_non_negative(&self) -> bool {
+        true
+    }
 }
 
 const impl Shape for int {
@@ -134,14 +157,17 @@ const impl Shape for int {
         *self
     }
     fn has_zero(&self) -> bool {
-        assert!(*self >= 0, "shape extent must be non-negative");
-        *self == 0
+        self.size() == 0
+    }
+    #[inline(always)]
+    fn is_non_negative(&self) -> bool {
+        *self >= 0
     }
 }
 
 const impl<const N: int> Shape for Int<N>
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
 {
     const STATIC_SIZE: Option<int> = Some(N);
     const STATIC_HAS_ZERO: bool = IS_ZERO::<N>;
@@ -150,6 +176,10 @@ where
     }
     fn has_zero(&self) -> bool {
         IS_ZERO::<N>
+    }
+    #[inline(always)]
+    fn is_non_negative(&self) -> bool {
+        true
     }
 }
 
@@ -170,6 +200,10 @@ const impl<H: [const] Shape, T: [const] Tuple + [const] Shape> Shape for Til<H, 
     fn has_zero(&self) -> bool {
         self.0.has_zero() | self.1.has_zero()
     }
+    #[inline(always)]
+    fn is_non_negative(&self) -> bool {
+        self.0.is_non_negative() && self.1.is_non_negative()
+    }
 }
 
 /// Returns the total coordinate count [`Shape::size`] of `shape`.
@@ -182,16 +216,27 @@ pub const fn has_zero<S: [const] Shape>(shape: &S) -> bool {
     shape.has_zero()
 }
 
+/// Returns `true` iff every leaf extent in `shape` is `>= 0` (never panics).
+pub const fn is_non_negative<S: [const] Shape>(shape: &S) -> bool {
+    shape.is_non_negative()
+}
+
 mod sealed {
+    use crate::True;
     use crate::integer::{IS_NON_NEG, Int, int};
 
     use super::ValidShapeExtent;
 
     /// Seals [`ShapeScalar`](super::ShapeScalar) to `int` and non-negative `Int<N>`.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a scalar shape extent",
+        label = "expected a scalar shape leaf (non-negative `Int<N>` or `i32`)",
+        note = "tuple shapes require a congruent tuple stride with matching structure"
+    )]
     #[doc(hidden)]
     pub trait SealedShapeScalar {}
     impl SealedShapeScalar for int {}
-    impl<const N: int> SealedShapeScalar for Int<N> where (): ValidShapeExtent<{ IS_NON_NEG::<N> }> {}
+    impl<const N: int> SealedShapeScalar for Int<N> where True: ValidShapeExtent<{ IS_NON_NEG::<N> }> {}
 }
 
 /// Sealed marker trait for scalar shape leaves (`int` and non-negative `Int<N>`).
@@ -213,7 +258,7 @@ const SHAPE_LEAF_IS_STATIC_ZERO<S: ShapeScalar>: bool = matches!(S::STATIC_VALUE
 /// Compile-time guard rejecting static zero shape leaves (`IS_ZERO == false`).
 #[doc(hidden)]
 pub const trait ValidPositiveShapeLeaf<const IS_ZERO: bool> {}
-const impl ValidPositiveShapeLeaf<false> for () {}
+const impl ValidPositiveShapeLeaf<false> for True {}
 
 /// Validates that every flattened shape leaf is strictly positive (`> 0`),
 /// rejecting static `Int<0>` at compile time and panicking on dynamic `<= 0`.
@@ -230,7 +275,7 @@ const impl<H, T> AssertPositiveShape for Til<H, T>
 where
     H: [const] ShapeScalar,
     T: [const] AssertPositiveShape,
-    (): ValidPositiveShapeLeaf<{ SHAPE_LEAF_IS_STATIC_ZERO::<H> }>,
+    True: ValidPositiveShapeLeaf<{ SHAPE_LEAF_IS_STATIC_ZERO::<H> }>,
 {
     fn assert_positive_shape(self) {
         if !<H as Integer>::IS_STATIC {
@@ -245,20 +290,39 @@ where
 pub const trait BinaryExtents: Shape {
     const STATIC_BINARY: Option<bool>;
     fn binary_extents(self) -> bool;
+    /// Returns the total domain size when every extent is a power of two and fits in `int`.
+    fn binary_extents_size(self) -> Option<int>;
+    /// Returns the total domain size when every extent before the last leaf is a power of two
+    /// and the last leaf is positive; `None` otherwise or if the product overflows `int`.
+    fn leading_binary_size(self) -> Option<int>;
 }
 const impl<S: [const] ShapeScalar> BinaryExtents for S {
     const STATIC_BINARY: Option<bool> = match S::STATIC_VALUE {
-        Some(s) => Some(s > 0 && s.count_ones() == 1),
+        Some(s) => Some(is_pow2(s)),
         None => None,
     };
     fn binary_extents(self) -> bool {
-        self.value() > 0 && self.value().count_ones() == 1
+        is_pow2(self.value())
+    }
+    fn binary_extents_size(self) -> Option<int> {
+        let s = self.value();
+        if is_pow2(s) { Some(s) } else { None }
+    }
+    fn leading_binary_size(self) -> Option<int> {
+        let s = self.value();
+        if s > 0 { Some(s) } else { None }
     }
 }
 const impl BinaryExtents for Nil {
     const STATIC_BINARY: Option<bool> = Some(true);
     fn binary_extents(self) -> bool {
         true
+    }
+    fn binary_extents_size(self) -> Option<int> {
+        Some(1)
+    }
+    fn leading_binary_size(self) -> Option<int> {
+        Some(1)
     }
 }
 const impl<H: [const] BinaryExtents, T: [const] BinaryExtents + Tuple> BinaryExtents for Til<H, T> {
@@ -269,5 +333,21 @@ const impl<H: [const] BinaryExtents, T: [const] BinaryExtents + Tuple> BinaryExt
     };
     fn binary_extents(self) -> bool {
         self.0.binary_extents() && self.1.binary_extents()
+    }
+    fn binary_extents_size(self) -> Option<int> {
+        match (self.0.binary_extents_size(), self.1.binary_extents_size()) {
+            (Some(a), Some(b)) => mul_maybe_overflows(a, b),
+            _ => None,
+        }
+    }
+    fn leading_binary_size(self) -> Option<int> {
+        if T::LEAVES == 0 {
+            self.0.leading_binary_size()
+        } else {
+            match (self.0.binary_extents_size(), self.1.leading_binary_size()) {
+                (Some(a), Some(b)) => mul_maybe_overflows(a, b),
+                _ => None,
+            }
+        }
     }
 }

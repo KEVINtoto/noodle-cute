@@ -33,13 +33,14 @@
 use core::cmp::Ordering;
 use core::marker::ConstParamTy;
 
+use crate::True;
 use crate::integer::{IS_NON_NEG, add, cmp as scalar_cmp, eq as scalar_eq, int, lt};
 use crate::tuple::{Mode, ModeEnd};
 
 /// Compile-time guard restricting basis path mode indices to non-negative values (`VALID == true`).
 #[doc(hidden)]
 pub const trait ValidBasisMode<const VALID: bool> {}
-const impl ValidBasisMode<true> for () {}
+const impl ValidBasisMode<true> for True {}
 
 /// Marker and depth query trait for non-negative type-level coordinate paths
 /// ([`Mode`] and [`ModeEnd`]).
@@ -54,7 +55,7 @@ const impl BasisPath for ModeEnd {
 
 const impl<const M: int, Next: [const] BasisPath> BasisPath for Mode<M, Next>
 where
-    (): [const] ValidBasisMode<{ IS_NON_NEG::<M> }>,
+    True: [const] ValidBasisMode<{ IS_NON_NEG::<M> }>,
 {
     const DEPTH: int = add(1, Next::DEPTH);
 }
@@ -67,14 +68,14 @@ pub const trait AppendMode<const M: int>: [const] BasisPath {
 
 const impl<const M: int> AppendMode<M> for ModeEnd
 where
-    (): [const] ValidBasisMode<{ IS_NON_NEG::<M> }>,
+    True: [const] ValidBasisMode<{ IS_NON_NEG::<M> }>,
 {
     type Output = Mode<M, ModeEnd>;
 }
 
 const impl<const H: int, Next: [const] AppendMode<M>, const M: int> AppendMode<M> for Mode<H, Next>
 where
-    (): [const] ValidBasisMode<{ IS_NON_NEG::<H> }>,
+    True: [const] ValidBasisMode<{ IS_NON_NEG::<H> }>,
 {
     type Output = Mode<H, Next::Output>;
 }

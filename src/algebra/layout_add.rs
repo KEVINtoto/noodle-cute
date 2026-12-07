@@ -65,10 +65,33 @@
 //!
 //! - Both layouts must have strictly positive extents, equal total domain sizes, and a common
 //!   refinement of size `|A|`.
+//! - [`F2`](crate::f2::F2) strides are supported: splitting a nonzero `F2` mode across a common
+//!   domain requires power-of-two sub-mode radices, and integer vs `F2` strides on the same
+//!   generator cannot be added.
 //! - Violations and arithmetic overflows fail at compile time for static operands and panic at
 //!   runtime for dynamic operands.
 //!
 //! # Compile-Time Rejections
+//!
+//! Splitting a nonzero F2 stride at an interior non-binary radix introduces carries:
+//!
+//! ```compile_fail,E0277
+//! # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+//! # #![allow(incomplete_features)]
+//! use noodle_cute::{algebra::layout_add, f2::f2, integer::Int, layout::Layout, int_tuple, tuple};
+//! let a = Layout::new(Int::<9>, f2(Int::<1>));
+//! let b = Layout::new(int_tuple![Int::<3>, Int::<3>], tuple![f2(Int::<2>), f2(Int::<4>)]);
+//! let _ = layout_add(a, b);
+//! ```
+//!
+//! ```compile_fail,E0277
+//! # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+//! # #![allow(incomplete_features)]
+//! use noodle_cute::{algebra::layout_add, f2::f2, integer::Int, layout::Layout, int_tuple, tuple};
+//! let a = Layout::new(int_tuple![Int::<3>, Int::<3>], tuple![f2(Int::<2>), f2(Int::<4>)]);
+//! let b = Layout::new(Int::<9>, f2(Int::<1>));
+//! let _ = layout_add(a, b);
+//! ```
 //!
 //! Size mismatch is rejected at compile time for static shapes:
 //!
@@ -165,9 +188,11 @@
 //! let _ = layout_add_with_profile(a, a, int_tuple![(1, 1), 1]);
 //! ```
 
+use crate::True;
+use crate::integer::{div, int, is_pow2, rem};
 use crate::layout::Layout;
 use crate::shape::{AssertPositiveShape, IndexToCoord, Shape, ShapeScalar};
-use crate::stride::{Accumulate, InnerProduct, Stride};
+use crate::stride::{Accumulate, ContainsF2, InnerProduct, Stride};
 use crate::tuple::{
     FlatTuple, Flatten, Item, Leaf, LeafProfile, Nil, NilProfile, Til, Tuple, TupleProfile,
 };
@@ -193,7 +218,7 @@ const STATIC_SIZES_COMPATIBLE<SA: Shape, SB: Shape>: bool = static_sizes_compati
 /// Type-level guard asserting that two static shapes have equal non-overflowing sizes.
 #[doc(hidden)]
 pub const trait ValidLayoutAddSizes<const OK: bool> {}
-const impl ValidLayoutAddSizes<true> for () {}
+const impl ValidLayoutAddSizes<true> for True {}
 
 /// Canonicalizes a layout by flattening, running `Coalesce<true>`, and dropping a trailing
 /// static unit mode when rank >= 2 (preserving standalone `1:d`, matching PyCuTe's `_coalesce`).
@@ -232,6 +257,105 @@ type CanonShape<S, D> = <Layout<S, D> as CanonicalCoalesce>::Shape;
 type CanonStride<S, D> = <Layout<S, D> as CanonicalCoalesce>::Stride;
 type CanonLayout<S, D> = Layout<CanonShape<S, D>, CanonStride<S, D>>;
 
+/// Checks a common-domain generator against the radix of its original mode.
+/// An interior split of a nonzero F2 mode must separate disjoint bit fields.
+#[doc(hidden)]
+pub const trait RefinementBoundary: Copy {
+    const HAS_F2: bool;
+    fn valid_boundary(layout: Option<Self>, weight: int) -> Option<bool>;
+}
+
+const impl<S: ShapeScalar, D: [const] ContainsF2 + Copy> RefinementBoundary for Layout<S, D> {
+    const HAS_F2: bool = D::HAS_F2;
+    fn valid_boundary(layout: Option<Self>, weight: int) -> Option<bool> {
+        if weight <= 1 || is_pow2(weight) {
+            return Some(true);
+        }
+        match D::active_f2(match layout {
+            Some(l) => Some(l.stride),
+            None => None,
+        }) {
+            Some(active) => Some(!active),
+            None => None,
+        }
+    }
+}
+
+const impl RefinementBoundary for Layout<Nil, Nil> {
+    const HAS_F2: bool = false;
+    fn valid_boundary(_: Option<Self>, _: int) -> Option<bool> {
+        Some(true)
+    }
+}
+
+const impl<H: [const] Shape, T: Copy, D: Copy, R: Copy> RefinementBoundary
+    for Layout<Til<H, T>, Til<D, R>>
+where
+    Layout<H, D>: [const] RefinementBoundary,
+    Layout<T, R>: [const] RefinementBoundary,
+{
+    const HAS_F2: bool = Layout::<H, D>::HAS_F2 || Layout::<T, R>::HAS_F2;
+    fn valid_boundary(layout: Option<Self>, weight: int) -> Option<bool> {
+        if weight <= 1 {
+            return Some(true);
+        }
+        let (extent, head, tail) = match layout {
+            Some(l) => (
+                Some(l.shape.0.size()),
+                Some(Layout {
+                    shape: l.shape.0,
+                    stride: l.stride.0,
+                }),
+                Some(Layout {
+                    shape: l.shape.1,
+                    stride: l.stride.1,
+                }),
+            ),
+            None => (H::STATIC_SIZE, None, None),
+        };
+        let Some(n) = extent else { return None };
+        if n == 0 {
+            return None;
+        }
+        if weight < n {
+            Layout::<H, D>::valid_boundary(head, weight)
+        } else if rem(weight, n) != 0 {
+            Some(false)
+        } else {
+            Layout::<T, R>::valid_boundary(tail, div(weight, n))
+        }
+    }
+}
+
+const STATIC_BOUNDARY<L: const RefinementBoundary, W: ShapeScalar>: Option<bool> =
+    if !L::HAS_F2 { Some(true) } else {
+        match W::STATIC_VALUE {
+            Some(w) => L::valid_boundary(None, w),
+            None => None,
+        }
+    };
+
+const VALID_BOUNDARY<L: const RefinementBoundary, W: ShapeScalar>: bool =
+    !matches!(STATIC_BOUNDARY::<L, W>, Some(false));
+
+/// Allows a generator whose radix is compatible with the original F2 mode.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "layout_add refinement carries in a nonzero F2 mode",
+    note = "splitting an F2 mode across a common domain requires power-of-two sub-mode radices"
+)]
+pub trait ValidRefinementBoundary<const VALID: bool> {}
+impl ValidRefinementBoundary<true> for True {}
+
+const fn check_boundary<L: const RefinementBoundary, W: [const] ShapeScalar>(layout: L, weight: W) {
+    if STATIC_BOUNDARY::<L, W>.is_none() {
+        assert!(
+            matches!(L::valid_boundary(Some(layout), weight.value()), Some(true)),
+            "layout_add refinement carries in an F2 mode"
+        );
+    }
+}
+
 /// Evaluates `A_co(d_k) + B_co(d_k)` at every leaf `d_k` of `G.stride`.
 #[doc(hidden)]
 pub const trait EvalSumStrides<SA, DA, SB, DB>: FlatTuple {
@@ -249,6 +373,10 @@ const impl<SA: Copy, DA: Copy, SB: Copy, DB: Copy> EvalSumStrides<SA, DA, SB, DB
 
 const impl<DH, DT, SA, DA, SB, DB, ValA, ValB> EvalSumStrides<SA, DA, SB, DB> for Til<DH, DT>
 where
+    Layout<SA, DA>: const RefinementBoundary,
+    Layout<SB, DB>: const RefinementBoundary,
+    True: ValidRefinementBoundary<{ VALID_BOUNDARY::<Layout<SA, DA>, DH> }>
+        + ValidRefinementBoundary<{ VALID_BOUNDARY::<Layout<SB, DB>, DH> }>,
     DH: [const] ShapeScalar + [const] IndexToCoord<SA> + [const] IndexToCoord<SB>,
     DT: [const] EvalSumStrides<SA, DA, SB, DB>,
     SA: Shape,
@@ -264,6 +392,8 @@ where
     type Output = Til<<ValA as Accumulate<ValB>>::Output, DT::Output>;
 
     fn eval_sum_strides(self, a: Layout<SA, DA>, b: Layout<SB, DB>) -> Self::Output {
+        check_boundary(a, self.0);
+        check_boundary(b, self.0);
         let va = a.call(self.0);
         let vb = b.call(self.0);
         let sum = va.accumulate(vb);
@@ -328,11 +458,11 @@ where
     DA: Stride<SA>,
     SB: [const] Shape,
     DB: Stride<SB>,
-    (): ValidLayoutAddSizes<{ STATIC_SIZES_COMPATIBLE::<SA, SB> }>,
+    True: ValidLayoutAddSizes<{ STATIC_SIZES_COMPATIBLE::<SA, SB> }>,
     Layout<SA, DA>: [const] CanonicalCoalesce,
     Layout<SB, DB>: [const] CanonicalCoalesce,
     CanonLayout<SA, DA>: [const] GreatestCommonDomain<CanonLayout<SB, DB>>,
-    (): ValidLayoutAddSizes<{ STATIC_SIZES_COMPATIBLE::<GcdShapeOf<SA, DA, SB, DB>, SA> }>,
+    True: ValidLayoutAddSizes<{ STATIC_SIZES_COMPATIBLE::<GcdShapeOf<SA, DA, SB, DB>, SA> }>,
     GcdStrideOf<SA, DA, SB, DB>: [const] EvalSumStrides<
             CanonShape<SA, DA>,
             CanonStride<SA, DA>,

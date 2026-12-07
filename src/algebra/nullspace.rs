@@ -3,8 +3,9 @@
 //! For a layout $L : \mathbb{Z}_{|L|} \to D$ with flattened shapes $(s_0, \dots, s_{k-1})$,
 //! flattened strides $(d_0, \dots, d_{k-1})$, and exclusive shape prefix products
 //! $(p_0, \dots, p_{k-1})$, [`nullspace`] collects every mode whose stride is statically
-//! known to be zero (`Int<0>`, `BasisCombination<Nil>`, or `BasisTerm` with a statically-zero
-//! coefficient) and returns the compact layout enumerating their 1D domain coordinates:
+//! known to be zero (`Int<0>`, `F2<Int<0>>`, `BasisCombination<Nil>`, or `BasisTerm` with a
+//! statically-zero coefficient) and returns the compact layout enumerating their 1D domain
+//! coordinates:
 //!
 //! $$\mathrm{nullspace}(L) = (s_i)_{i \in Z} : (p_i)_{i \in Z}, \qquad Z = \{i \mid d_i \equiv_{\text{static}} 0\}$$
 //!
@@ -43,8 +44,9 @@
 //!
 //! # Notes
 //!
-//! - Only statically-zero strides are collected; a dynamic stride equal to `0` at runtime
-//!   is treated as non-zero statically and excluded.
+//! - Only statically-zero strides (`Int<0>`, `F2<Int<0>>`, `BasisCombination<Nil>`, or
+//!   static-zero `BasisTerm`) are collected; a dynamic `int` or `F2<int>` stride equal to `0`
+//!   at runtime is treated as non-zero statically and excluded.
 //! - Modes occurring strictly after the last statically-zero stride mode are never multiplied
 //!   into the prefix product, avoiding spurious overflow.
 //! - Static prefix-product overflow before a zero-stride mode fails at compile time (`E0080`):
@@ -64,6 +66,7 @@
 //! ```
 
 use crate::basis::{BasisCoeff, BasisCombination, BasisPath, BasisTerm, BasisTuple};
+use crate::f2::{F2, F2Scalar};
 use crate::integer::{ArithMul, Int, Integer, Product, int, mul};
 use crate::layout::{Layout, Tiler, tiler_to_layout};
 use crate::shape::{Shape, ShapeScalar};
@@ -98,6 +101,10 @@ pub const trait NullspaceStrideLeaf: Leaf {
 
 const impl<I: Integer> NullspaceStrideLeaf for I {
     const IS_STATIC_ZERO: bool = matches!(I::STATIC_VALUE, Some(0));
+}
+
+const impl<V: [const] F2Scalar> NullspaceStrideLeaf for F2<V> {
+    const IS_STATIC_ZERO: bool = matches!(V::STATIC_VALUE, Some(0));
 }
 
 const impl<V: BasisCoeff, P: BasisPath> NullspaceStrideLeaf for BasisTerm<V, P> {

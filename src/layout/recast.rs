@@ -1,4 +1,4 @@
-//! Element scale recasting (`Fraction`, `Recast`, `recast`).
+//! Element scale recasting (`Fraction`, `Recast`, `recast`, `recast_layout`).
 //!
 //! Adjusts a [`Layout`]'s shape and stride when the underlying element size changes by a
 //! positive integer or rational factor `num / den`.
@@ -7,8 +7,11 @@
 //!
 //! - [`Fraction`]: Rational scale factor `num / den` (defaulting `den` to [`Int<1>`]).
 //! - [`RecastScale`]: Positive integer or [`Fraction`] scale accepted by [`recast`].
-//! - [`Recast`] / [`recast`] / [`recast_leaf_values`]: Rescales static or dynamic layouts
-//!   while enforcing divisibility and checked [`int`] arithmetic.
+//! - [`RecastTypeScale`]: Reduced rational type-size ratio `size_of::<New>() / size_of::<Old>()`.
+//! - [`Recast`] / [`recast`] / [`Layout::recast`]: Rescales static or dynamic layouts
+//!   while enforcing divisibility and overflow checks in [`integer`](crate::integer).
+//! - [`recast_layout`] / [`Layout::recast_layout`]: Rescales between `Old` and `New` element types.
+//! - [`recast_leaf_values`]: Scalar leaf rescaling helper.
 //!
 //! # Usage
 //!
@@ -29,15 +32,22 @@
 //! # Notes
 //!
 //! - Requires non-negative shape extents and strictly positive scale numerators/denominators.
-//! - Zero-stride leaves (`0`, `Int<0>`, or empty `BasisCombination<Nil>`) preserve `(shape, 0)`.
-//! - F2 strides support aligned binary scaling and carry-free integer progressions.
-//!   Packing a smaller power-of-two stride groups adjacent coordinates into one element.
+//! - Zero-stride leaves (`0`, `Int<0>`, `F2<Int<0>>`/`F2(0)`, zero-coefficient `BasisTerm`,
+//!   or `BasisCombination<Nil>`) preserve `(shape, 0)`.
+//! - [`F2`] strides support aligned binary scaling (`is_pow2(n)`, `is_pow2(d)`, and
+//!   `dd % n == 0 || is_pow2(dd)`) and carry-free integer progressions; non-equivalent `F2`
+//!   rescales fail at compile time when static or panic at runtime.
+//! - [`recast_layout`] rejects zero-sized element types and sizes exceeding `int::MAX` at compile time.
 //! - Divisibility violations or [`int`] overflow fail at compile time when shape, stride, and
 //!   scale are all static, and panic at runtime when any operand is dynamic.
 
+use crate::True;
 use crate::basis::{BasisCoeff, BasisCombination, BasisPath, BasisTerm};
-use crate::integer::ops::carry_free_mask;
-use crate::integer::{IS_NON_NEG, Int, Integer, add, ceil_div, div, floor_divmod, gcd, int, mul};
+use crate::f2::{F2, F2Scalar, ValidF2Value};
+use crate::integer::{
+    IS_NON_NEG, Int, Integer, add, carry_free_mask, ceil_div, div, floor_divmod, gcd, int, is_pow2,
+    mul, rem,
+};
 use crate::shape::{Shape, ShapeScalar, ValidShapeExtent};
 use crate::stride::Stride;
 use crate::tuple::{Leaf, Nil, Til, Tuple};
@@ -95,8 +105,7 @@ pub(crate) const fn recast_f2_leaf_values(s: int, dd: int, num: int, den: int) -
     let result = recast_leaf_values(s, dd, n, d);
     // Binary scaling shifts the polynomial coefficients directly. Other
     // ratios are exact when both address sequences are ordinary progressions.
-    let binary =
-        n.count_ones() == 1 && d.count_ones() == 1 && (dd % n == 0 || dd.count_ones() == 1);
+    let binary = is_pow2(n) && is_pow2(d) && (rem(dd, n) == 0 || is_pow2(dd));
     assert!(
         dd <= 1
             || s <= 1
@@ -113,7 +122,8 @@ pub const trait RecastScale: Copy {
     const IS_STATIC: bool;
     /// Static numerator (`0` when dynamic or non-positive).
     const STATIC_NUM: int;
-    /// Static denominator (`1` for integers, `0` when dynamic or non-positive).
+    /// Static denominator: `1` for any [`Int`] (including non-positive `N`), `0` for dynamic
+    /// `int`, and for [`Fraction`] the static denominator or `0` when it is dynamic or non-positive.
     const STATIC_DEN: int;
 
     /// Returns positive `(num, den)`, panicking if zero or negative.
@@ -183,6 +193,16 @@ const impl<const D: int, const NEW_D: int> MakeStaticRecastStride<NEW_D> for Int
     }
 }
 
+const impl<V: [const] F2Scalar, const NEW_D: int> MakeStaticRecastStride<NEW_D> for F2<V>
+where
+    True: [const] ValidF2Value<{ IS_NON_NEG::<NEW_D> }>,
+{
+    type Output = F2<Int<NEW_D>>;
+    fn make_static_recast_stride() -> F2<Int<NEW_D>> {
+        F2::new(Int::<NEW_D>)
+    }
+}
+
 const impl<V, P, const NEW_D: int> MakeStaticRecastStride<NEW_D> for BasisTerm<V, P>
 where
     V: [const] BasisCoeff + [const] MakeStaticRecastStride<NEW_D>,
@@ -238,6 +258,20 @@ const impl<const D: int> RecastStrideScalar for Int<D> {
     }
     fn make_dynamic_out(new_d: int) -> int {
         new_d
+    }
+}
+
+const impl<V: [const] F2Scalar> RecastStrideScalar for F2<V> {
+    const IS_STATIC_COEFF: bool = V::IS_STATIC;
+    const STATIC_SIGNED: Option<int> = V::STATIC_VALUE;
+    const IS_F2_COEFF: bool = true;
+    type DynamicOut = F2<int>;
+
+    fn signed_coeff(&self) -> int {
+        self.value()
+    }
+    fn make_dynamic_out(new_d: int) -> F2<int> {
+        F2::new(new_d)
     }
 }
 
@@ -338,7 +372,7 @@ where
     D: [const] RecastStrideLeaf
         + [const] MakeStaticRecastStride<{ STATIC_RECAST_D::<S, D, Scale> }>,
     Scale: [const] RecastScale,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_RECAST_S::<S, D, Scale> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_RECAST_S::<S, D, Scale> }> }>,
 {
     type NewShape = Int<{ STATIC_RECAST_S::<S, D, Scale> }>;
     type NewStride = <D as MakeStaticRecastStride<{ STATIC_RECAST_D::<S, D, Scale> }>>::Output;
@@ -424,7 +458,7 @@ macro_rules! impl_recast_pair_leaf {
 }
 
 impl_recast_pair_leaf!([] int);
-impl_recast_pair_leaf!([const N: int,] Int<N> where (): [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>);
+impl_recast_pair_leaf!([const N: int,] Int<N> where True: [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>);
 
 const impl<SH, ST, DH, DT, Scale: [const] RecastScale> RecastPair<Til<DH, DT>, Scale>
     for Til<SH, ST>
@@ -490,4 +524,62 @@ pub const fn recast<L: [const] Recast<Scale>, Scale: [const] RecastScale>(
     scale: Scale,
 ) -> L::Output {
     layout.recast(scale)
+}
+
+const fn recast_type_ratio<Old, New>() -> (int, int) {
+    let old = size_of::<Old>();
+    let new = size_of::<New>();
+    assert!(
+        old > 0 && new > 0,
+        "recast_layout requires non-zero-sized element types",
+    );
+    assert!(
+        old <= int::MAX as usize && new <= int::MAX as usize,
+        "recast_layout element size exceeds int::MAX",
+    );
+    let (o, n) = (old as int, new as int);
+    let g = gcd(n, o);
+    (div(n, g), div(o, g))
+}
+
+/// Reduced numerator `size_of::<New>() / gcd(size_of::<New>(), size_of::<Old>())`.
+#[doc(hidden)]
+pub const RECAST_NUM<Old, New>: int = recast_type_ratio::<Old, New>().0;
+
+/// Reduced denominator `size_of::<Old>() / gcd(size_of::<New>(), size_of::<Old>())`.
+#[doc(hidden)]
+pub const RECAST_DEN<Old, New>: int = recast_type_ratio::<Old, New>().1;
+
+/// Reduced rational element-size scale `size_of::<New>() / size_of::<Old>()`.
+pub type RecastTypeScale<Old, New> =
+    Fraction<Int<{ RECAST_NUM::<Old, New> }>, Int<{ RECAST_DEN::<Old, New> }>>;
+
+/// Rescales `layout` from `Old` element units to `New` element units (CuTe `recast_layout<Old, New>`).
+///
+/// Pure layout transformation that never touches memory. Zero-sized element types are rejected
+/// at compile time.
+///
+/// # Examples
+///
+/// ```
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::int_tuple;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::layout::{Layout, recast_layout};
+///
+/// let bytes = Layout::new(int_tuple![Int::<16>, Int::<8>], int_tuple![Int::<1>, Int::<16>]);
+/// let words = recast_layout::<u8, u32, _>(&bytes);
+/// assert_eq!(
+///     words,
+///     Layout::new(int_tuple![Int::<4>, Int::<8>], int_tuple![Int::<1>, Int::<4>])
+/// );
+/// ```
+pub const fn recast_layout<Old, New, L>(
+    layout: &L,
+) -> <L as Recast<RecastTypeScale<Old, New>>>::Output
+where
+    L: [const] Recast<RecastTypeScale<Old, New>>,
+{
+    layout.recast(Fraction::new(Int, Int))
 }

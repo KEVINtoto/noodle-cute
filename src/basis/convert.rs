@@ -34,12 +34,13 @@
 //!
 //! # Notes
 //!
-//! - [`from_tuple`] drops static `Int<0>` entries and canonicalizes to
-//!   [`BasisCombination<Nil>`] (0 terms), [`BasisTerm`] (1 term), or
-//!   [`BasisCombination`] (2+ terms).
+//! - [`from_tuple`] drops static `Int<0>` and `F2<Int<0>>` entries (preserving nonzero [`F2`]
+//!   coefficients) and canonicalizes to [`BasisCombination<Nil>`] (0 terms), [`BasisTerm`]
+//!   (1 term), or [`BasisCombination`] (2+ terms).
 //! - [`as_tuple`] zero-pads omitted lower modes with [`Int<0>`] and collapses empty
-//!   combinations to [`Int<0>`], while leaving plain scalars and [`Nil`] unchanged.
+//!   combinations to [`Int<0>`], while leaving plain integers, [`F2`] values, and [`Nil`] unchanged.
 
+use crate::f2::{F2, F2Scalar};
 use crate::integer::{INCREASE, Int, Integer, int};
 use crate::tuple::{
     Append, FlatTuple, Item, LeafProfile, Mode, ModeEnd, Nil, NilProfile, Til, Tuple, TupleProfile,
@@ -143,8 +144,8 @@ pub type MakeBasisLikeOutput<T> = <<T as Item>::Profile as MakeBasisLikeTopProfi
 
 /// Builds a hierarchical tuple of unit basis vectors matching the structure of `profile`.
 ///
-/// Integer leaves map to `Int<1>` (`e![]`), [`Nil`] maps to `Nil`, and nested tuples
-/// assign `e![i, ...]` at each leaf path.
+/// Scalar leaves (such as integers and [`F2`]) map to `Int<1>` (`e![]`), [`Nil`] maps to
+/// `Nil`, and nested tuples assign `e![i, ...]` at each leaf path.
 pub const fn make_basis_like<T: Item>(_: T) -> MakeBasisLikeOutput<T>
 where
     T::Profile: [const] MakeBasisLikeTopProfile,
@@ -348,7 +349,8 @@ where
     }
 }
 
-/// Converts a hierarchical tuple into a canonical [`BasisTerm`] or [`BasisCombination`].
+/// Converts a hierarchical tuple (containing integers, [`F2`], basis terms/combinations,
+/// and [`Nil`]) into a canonical [`BasisTerm`] or [`BasisCombination`], dropping static zeros.
 pub const fn from_tuple<T: [const] CollectBasisTerms<0>>(
     t: T,
 ) -> <T::Terms as CanonicalBasis>::Output
@@ -624,6 +626,13 @@ const impl AsTuple for Nil {
 const impl<I: [const] Integer> AsTuple for I {
     type Output = I;
     fn as_tuple(self) -> I {
+        self
+    }
+}
+
+const impl<V: [const] F2Scalar> AsTuple for F2<V> {
+    type Output = Self;
+    fn as_tuple(self) -> Self {
         self
     }
 }

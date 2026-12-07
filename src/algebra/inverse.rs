@@ -29,17 +29,24 @@
 //!   Violations are rejected at compile time for static inputs and panic in [`left_inverse`]
 //!   for dynamic inputs.
 //!
-//! For binary-polynomial strides, inversion works on independently addressable
-//! coordinate bits. Canonical two-mode polynomial radices use the divisor's
-//! degree to bound the low digit. Static binary modes may split into smaller
-//! modes when successive inverse columns have different strides. Runtime axes
-//! with three or more active modes use binary elimination and return a fixed
-//! hierarchy of binary or unit extents. A partial binary digit contributes its
-//! independently variable low bits. The same basis handles non-binary static
-//! axes of three or more modes. Mixed integer and binary axes
-//! require binary domain extents so their index fields can be combined by XOR.
-//! The stride walk may return a partial inverse when a mode cannot extend the
-//! covered prefix.
+//! For [`F2`] binary-polynomial strides, [`right_inverse`] and [`left_inverse`]
+//! differ fundamentally:
+//! - [`left_inverse`] has no binary-elimination path: each `F2` codomain axis supports only a
+//!   single active mode with stride `F2(1)`, and mixed integer/`F2` axes invert independently
+//!   without requiring binary domain extents or lifting integer inverse strides into `F2`.
+//! - [`right_inverse`] works on independently addressable coordinate bits: canonical two-mode
+//!   polynomial radices bound the low digit by the divisor's degree, static binary modes may split
+//!   when successive columns have different strides, and axes with three or more active modes
+//!   that are dynamic or non-power-of-two use runtime binary elimination returning a fixed
+//!   32-bit hierarchy of binary or unit extents. In binary elimination, non-power-of-two modes
+//!   contribute their independently variable low binary bits (`<= s / 2`), and a trailing
+//!   non-power-of-two mode covering the domain tail with a power-of-two stride and positional
+//!   weight disjoint from the prefix preimages may be preserved whole. Mixed integer and `F2`
+//!   axes in [`right_inverse`] (when the built inverse mixes integer and `F2` strides) require
+//!   binary domain extents so index fields can combine by XOR and lift output strides into `F2`;
+//!   static non-binary extents are rejected at compile time and dynamic ones panic.
+//!
+//! The stride walk may return a partial inverse when a mode cannot extend the covered prefix.
 //!
 //! # Main Interfaces
 //!
@@ -181,23 +188,29 @@
 
 use core::marker::ConstParamTy;
 
+use crate::True;
 use crate::basis::{
     Basis, BasisCoeff, BasisPath, CoeffAlgebra, ComparePath, MakeBasisLikeOutput,
     MakeBasisLikeTopProfile, ModeEnd, PathOrdering, make_basis_like,
 };
-use crate::integer::ops::{BinaryPreimages, checked_clmul};
-use crate::integer::{BOTH_STATIC, IS_NON_NEG, Int, Integer, div, eq, int, mul, rem};
-use crate::layout::{Coprofile, Layout, LayoutBase, Tiler, tiler_to_layout};
+use crate::f2::{
+    BinaryPreimages, F2, F2Scalar, F2XorOutput, F2XorScalar, ValidF2Value, clmul_maybe_overflows,
+    f2, f2_add,
+};
+use crate::integer::{
+    BOTH_STATIC, IS_NON_NEG, Int, Integer, bit_floor, bit_length, bitxor, carry_free_mask, div, eq,
+    int, is_pow2, mul, mul_maybe_overflows, rem, sub, uint,
+};
+use crate::layout::{Coprofile, Layout, LayoutBase, ScaleIfNotOne, Tiler, tiler_to_layout};
 use crate::shape::{
     AssertPositiveShape, BinaryExtents, IndexToCoord, Shape, ShapeScalar, ValidShapeExtent,
 };
-use crate::stride::{InnerProduct, PrefixProduct, Stride, StrideScalar, prefix_product_with};
-use crate::swizzle::{F2, F2Scalar, F2XorOutput, F2XorScalar, f2, f2_add};
+use crate::stride::{
+    ContainsF2, InnerProduct, PrefixProduct, Stride, StrideScalar, prefix_product_with,
+};
 use crate::tuple::{Append, FlatTuple, Flatten, Item, Leaf, LeafProfile, Nil, Til, Tuple};
 
 use super::coalesce::{Coalesce, DropTrailingUnit};
-use crate::layout::ScaleIfNotOne;
-use crate::stride::ContainsF2;
 
 /// Scalar `(shape, stride, pps)` mode triple collected along a single codomain axis.
 #[doc(hidden)]
@@ -590,6 +603,22 @@ pub struct ExhaustedExtent;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynamicExtent(pub Option<int>);
 
+impl DynamicExtent {
+    const fn advance(current: Option<int>, extent: int) -> Self {
+        match current {
+            Some(c) => Self(mul_maybe_overflows(c, extent)),
+            None => Self(None),
+        }
+    }
+
+    const fn advance_f2(current: Option<int>, extent: int) -> Self {
+        match current {
+            Some(c) => Self(clmul_maybe_overflows(c, extent)),
+            None => Self(None),
+        }
+    }
+}
+
 const impl<const N: int> RightRunningExtent for Int<N> {
     const STATIC_EXTENT: Option<int> = Some(N);
     const IS_EXHAUSTED: bool = false;
@@ -647,7 +676,7 @@ const fn right_fold_action<S: ShapeScalar, D: Integer, CurrD: RightRunningExtent
             }
             match S::STATIC_VALUE {
                 Some(s) => {
-                    if c.checked_mul(s).is_some() {
+                    if mul_maybe_overflows(c, s).is_some() {
                         RightFoldAction::StaticMatchStaticNext
                     } else {
                         RightFoldAction::StaticMatchExhausted
@@ -813,10 +842,7 @@ where
     > as PrependInverseMode<S, P>>::Stride;
 
     fn right_inverse_fold_step(self, curr_d: CurrD) -> Layout<Self::Shape, Self::Stride> {
-        let next_curr = match curr_d.dynamic_extent() {
-            Some(c) => DynamicExtent(c.checked_mul(self.0.shape.value())),
-            None => DynamicExtent(None),
-        };
+        let next_curr = DynamicExtent::advance(curr_d.dynamic_extent(), self.0.shape.value());
         let tail = self.1.right_inverse_fold(next_curr);
         tail.prepend_inverse_mode(self.0.shape, self.0.pps)
     }
@@ -852,10 +878,7 @@ where
             None => false,
         };
         if matched {
-            let next_curr = match curr_opt {
-                Some(c) => DynamicExtent(c.checked_mul(s)),
-                None => DynamicExtent(None),
-            };
+            let next_curr = DynamicExtent::advance(curr_opt, s);
             let tail = self.1.right_inverse_fold(next_curr);
             tail.prepend_inverse_mode(s, self.0.pps.value())
         } else {
@@ -1083,7 +1106,7 @@ where
     PrevD: ShapeScalar,
     PrevS: ShapeScalar,
     PrevP: ShapeScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
     Rest: FlatTuple + [const] LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>,
 {
     type Shape = <Rest as LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>>::Shape;
@@ -1109,8 +1132,8 @@ where
     PrevD: ShapeScalar,
     PrevS: ShapeScalar,
     PrevP: ShapeScalar + StrideScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_GAP::<D, PrevD> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_GAP::<D, PrevD> }> }>,
     Rest: FlatTuple + [const] LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>,
     Layout<
         <Rest as LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>>::Shape,
@@ -1147,7 +1170,7 @@ where
     PrevD: [const] ShapeScalar,
     PrevS: [const] ShapeScalar,
     PrevP: ShapeScalar + StrideScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LEFT_NEXT_D::<D> }> }>,
     Rest: FlatTuple + [const] LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>,
     Layout<
         <Rest as LeftInverseFold<Int<{ STATIC_LEFT_NEXT_D::<D> }>, S, P>>::Shape,
@@ -1286,7 +1309,8 @@ pub const trait InvertSortedAxis<
 {
     type Shape: Shape;
     type Stride: Stride<Self::Shape>;
-    fn invert_sorted_axis(self) -> Layout<Self::Shape, Self::Stride>;
+    fn invert_sorted_axis(self, domain_tail_size: Option<int>)
+    -> Layout<Self::Shape, Self::Stride>;
 }
 
 const impl<M> InvertSortedAxis<true, { AxisAlgebra::Integer }> for M
@@ -1304,7 +1328,7 @@ where
         <M as RightInverseFold<Int<1>>>::Stride,
     > as FinalizeRightAxis>::Stride;
 
-    fn invert_sorted_axis(self) -> Layout<Self::Shape, Self::Stride> {
+    fn invert_sorted_axis(self, _: Option<int>) -> Layout<Self::Shape, Self::Stride> {
         self.right_inverse_fold(Int).finalize_right_axis()
     }
 }
@@ -1326,7 +1350,7 @@ where
         <M as LeftInverseFold<Int<1>, Int<1>, Int<0>>>::Stride,
     > as FinalizeLeftAxis>::Stride;
 
-    fn invert_sorted_axis(self) -> Layout<Self::Shape, Self::Stride> {
+    fn invert_sorted_axis(self, _: Option<int>) -> Layout<Self::Shape, Self::Stride> {
         let raw = self.left_inverse_fold(Int, Int, Int);
         raw.finalize_left_axis()
     }
@@ -1462,6 +1486,11 @@ pub enum F2RightFoldAction {
     DynamicStep,
 }
 
+const fn f2_residue_fits(s: int, residue: int, c: int) -> bool {
+    let max_coord = sub(s, 1);
+    matches!(clmul_maybe_overflows(max_coord, residue), Some(product) if product < c)
+}
+
 const fn f2_right_fold_action<S: ShapeScalar, D: F2Scalar, CurrD: RightRunningExtent>()
 -> F2RightFoldAction {
     if CurrD::IS_EXHAUSTED {
@@ -1469,11 +1498,11 @@ const fn f2_right_fold_action<S: ShapeScalar, D: F2Scalar, CurrD: RightRunningEx
     }
     match (D::STATIC_VALUE, CurrD::STATIC_EXTENT) {
         (Some(d), Some(c)) => {
-            let residue = c ^ d;
+            let residue = bitxor(c, d);
             if residue == 0 {
                 match S::STATIC_VALUE {
                     Some(s) => {
-                        if checked_clmul(c, s).is_ok() {
+                        if clmul_maybe_overflows(c, s).is_some() {
                             F2RightFoldAction::StaticZeroResStaticNext
                         } else {
                             F2RightFoldAction::StaticZeroResExhausted
@@ -1484,18 +1513,13 @@ const fn f2_right_fold_action<S: ShapeScalar, D: F2Scalar, CurrD: RightRunningEx
             } else {
                 match S::STATIC_VALUE {
                     Some(s) => {
-                        if s <= 1 {
+                        if s <= 1 || !f2_residue_fits(s, residue, c) {
                             return F2RightFoldAction::StaticSkip;
                         }
-                        match checked_clmul(s - 1, residue) {
-                            Ok(reach) if reach < c => {
-                                if checked_clmul(c, s).is_ok() {
-                                    F2RightFoldAction::StaticBackSubStaticNext
-                                } else {
-                                    F2RightFoldAction::StaticBackSubExhausted
-                                }
-                            }
-                            _ => F2RightFoldAction::StaticSkip,
+                        if clmul_maybe_overflows(c, s).is_none() {
+                            F2RightFoldAction::StaticBackSubExhausted
+                        } else {
+                            F2RightFoldAction::StaticBackSubStaticNext
                         }
                     }
                     None => F2RightFoldAction::DynamicStep,
@@ -1510,23 +1534,20 @@ const F2_RIGHT_FOLD_ACTION<S: ShapeScalar, D: F2Scalar, CurrD: RightRunningExten
     F2RightFoldAction = {
     let action = f2_right_fold_action::<S, D, CurrD>();
     if matches!(action,F2RightFoldAction::StaticBackSubStaticNext | F2RightFoldAction::StaticBackSubExhausted)
-        && Acc::Shape::LEAVES > 1 && matches!(S::STATIC_VALUE,Some(s) if s > 2 && s.count_ones()==1) {
+        && Acc::Shape::LEAVES > 1 && matches!(S::STATIC_VALUE,Some(s) if s > 2 && is_pow2(s)) {
         F2RightFoldAction::SplitBits
     } else { action }
 };
 
 const STATIC_F2_RESIDUE<CurrD: RightRunningExtent, D: F2Scalar>: int =
     match (CurrD::STATIC_EXTENT, D::STATIC_VALUE) {
-        (Some(c), Some(d)) => c ^ d,
+        (Some(c), Some(d)) => bitxor(c, d),
         _ => 0,
     };
 
 const STATIC_F2_NEXT_D<CurrD: RightRunningExtent, S: ShapeScalar>: int =
     match (CurrD::STATIC_EXTENT, S::STATIC_VALUE) {
-        (Some(c), Some(s)) => match checked_clmul(c, s) {
-            Ok(v) => v,
-            Err(_) => 1,
-        },
+        (Some(c), Some(s)) => clmul_maybe_overflows(c, s).unwrap_or(1),
         _ => 1,
     };
 
@@ -1546,8 +1567,8 @@ const impl ShapeScalarToF2 for int {
 
 const impl<const N: int> ShapeScalarToF2 for Int<N>
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
-    (): [const] crate::swizzle::ValidF2Value<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidF2Value<{ IS_NON_NEG::<N> }>,
 {
     type Scalar = Int<N>;
     fn to_f2(self) -> F2<Int<N>> {
@@ -1730,13 +1751,7 @@ where
         acc: Acc,
     ) -> Layout<Self::Shape, Self::Stride> {
         let s = self.0.shape.value();
-        let next_curr = match curr_d.dynamic_extent() {
-            Some(c) => match checked_clmul(c, s) {
-                Ok(v) => DynamicExtent(Some(v)),
-                Err(_) => DynamicExtent(None),
-            },
-            None => DynamicExtent(None),
-        };
+        let next_curr = DynamicExtent::advance_f2(curr_d.dynamic_extent(), s);
         let next_acc = acc.append_inverse_mode(self.0.shape, self.0.pps.to_f2());
         self.1.f2_right_inverse_fold(next_curr, next_acc)
     }
@@ -1801,7 +1816,7 @@ where
     CurrD: RightRunningExtent,
     AccS: Shape,
     AccD: Stride<AccS>,
-    (): [const] crate::swizzle::ValidF2Value<{ IS_NON_NEG::<{ STATIC_F2_RESIDUE::<CurrD, D> }> }>,
+    True: [const] ValidF2Value<{ IS_NON_NEG::<{ STATIC_F2_RESIDUE::<CurrD, D> }> }>,
     F2<Int<{ STATIC_F2_RESIDUE::<CurrD, D> }>>: [const] IndexToCoord<AccS>,
     <F2<Int<{ STATIC_F2_RESIDUE::<CurrD, D> }>> as IndexToCoord<AccS>>::Output:
         [const] InnerProduct<AccD, Output = F2<CorrV>>,
@@ -1846,7 +1861,7 @@ where
     CurrD: RightRunningExtent,
     AccS: Shape,
     AccD: Stride<AccS>,
-    (): [const] crate::swizzle::ValidF2Value<{ IS_NON_NEG::<{ STATIC_F2_RESIDUE::<CurrD, D> }> }>,
+    True: [const] ValidF2Value<{ IS_NON_NEG::<{ STATIC_F2_RESIDUE::<CurrD, D> }> }>,
     F2<Int<{ STATIC_F2_RESIDUE::<CurrD, D> }>>: [const] IndexToCoord<AccS>,
     <F2<Int<{ STATIC_F2_RESIDUE::<CurrD, D> }>> as IndexToCoord<AccS>>::Output:
         [const] InnerProduct<AccD, Output = F2<CorrV>>,
@@ -1908,28 +1923,21 @@ where
         let matched = if s <= 1 || d == 0 {
             false
         } else if let Some(c) = curr_opt {
-            let residue = c ^ d;
-            if residue == 0 {
-                true
-            } else {
-                matches!(checked_clmul(s - 1, residue), Ok(reach) if reach < c)
-            }
+            let residue = bitxor(c, d);
+            residue == 0 || f2_residue_fits(s, residue, c)
         } else {
             false
         };
         if matched {
             let c = curr_opt.unwrap();
-            let residue = c ^ d;
+            let residue = bitxor(c, d);
             let base_stride = f2(Integer::value(self.0.pps));
             let stride = if residue == 0 {
                 base_stride
             } else {
                 f2_add(base_stride, acc.eval_f2_residue(f2(residue)))
             };
-            let next_curr = match checked_clmul(c, s) {
-                Ok(v) => DynamicExtent(Some(v)),
-                Err(_) => DynamicExtent(None),
-            };
+            let next_curr = DynamicExtent::advance_f2(curr_opt, s);
             let next_acc = acc.append_inverse_mode(s, stride);
             self.1.f2_right_inverse_fold(next_curr, next_acc)
         } else {
@@ -1946,15 +1954,15 @@ where
 /// is the identity on the resulting contiguous binary space.
 const fn polynomial_radices(s: int, d: int, p: int, t: int, e: int, q: int) -> [int; 4] {
     let mut modes = [s, t, e, q];
-    if p == 1 && q == s && s.count_ones() > 1 && t > 1 {
-        let h = 1 << (int::BITS - 1 - s.leading_zeros());
+    if p == 1 && q == s && s > 1 && !is_pow2(s) && t > 1 {
+        let h = bit_floor(s);
         modes[0] = h;
-        if d == 1 && e == s && t.count_ones() == 1 {
+        if d == 1 && e == s && is_pow2(t) {
             modes[2] = h;
             modes[3] = h;
         }
-    } else if q == 1 && p == t && t.count_ones() > 1 && s > 1 {
-        modes[1] = 1 << (int::BITS - 1 - t.leading_zeros());
+    } else if q == 1 && p == t && t > 1 && !is_pow2(t) && s > 1 {
+        modes[1] = bit_floor(t);
     }
     modes
 }
@@ -1972,7 +1980,7 @@ const PAIR_VALUES<S:Integer,D:Integer,P:Integer,T:Integer,E:Integer,Q:Integer>:[
         _=>[0;4],
     };
 const PAIR_CASE<S:Integer,D:Integer,P:Integer,T:Integer,E:Integer,Q:Integer>:int =
-    if matches!((S::STATIC_VALUE,T::STATIC_VALUE),(Some(s),Some(t)) if s.count_ones()==1 && t.count_ones()==1) {0}
+    if matches!((S::STATIC_VALUE,T::STATIC_VALUE),(Some(s),Some(t)) if is_pow2(s) && is_pow2(t)) {0}
     else if S::IS_STATIC && D::IS_STATIC && P::IS_STATIC && T::IS_STATIC && E::IS_STATIC && Q::IS_STATIC {1}
     else {-1};
 const PAIR_S<S:Integer,D:Integer,P:Integer,T:Integer,E:Integer,Q:Integer>:int=PAIR_VALUES::<S,D,P,T,E,Q>[0];
@@ -1994,7 +2002,7 @@ const impl<M: FlatTuple> NormalizeRadix<0> for M {
 const impl<S: ShapeScalar, D: F2Scalar, P: ShapeScalar, T: ShapeScalar, E: F2Scalar, Q: ShapeScalar>
     NormalizeRadix<1> for PairModes<S, D, P, T, E, Q>
 where
-    (): [const] crate::swizzle::ValidF2Value<{ IS_NON_NEG::<{ PAIR_E::<S, D, P, T, E, Q> }> }>,
+    True: [const] ValidF2Value<{ IS_NON_NEG::<{ PAIR_E::<S, D, P, T, E, Q> }> }>,
 {
     type Modes = PairModes<
         Int<{ PAIR_S::<S, D, P, T, E, Q> }>,
@@ -2082,15 +2090,31 @@ const impl<H: Leaf, J: Leaf, K: Leaf, T: FlatTuple> InverseRadix for Til<H, Til<
         self
     }
 }
-/// Adds each independent coordinate bit of a sorted mode to the binary basis.
+/// Candidate trailing mode `(shape, stride, pps)` on a sorted F2 axis.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct F2TailMode {
+    shape: int,
+    stride: int,
+    pps: int,
+}
+
+/// Adds each independent coordinate bit of a sorted mode to the binary basis
+/// and identifies the highest-weight active mode on the axis.
 #[doc(hidden)]
 pub const trait InsertInverseBits: FlatTuple {
     const STATIC_BINARY: bool;
-    fn insert_bits(self, basis: &mut BinaryPreimages);
+    /// Inserts independent coordinate bits for every active mode whose positional weight differs from `skip_p`.
+    fn insert_bits(self, basis: &mut BinaryPreimages, skip_p: int);
+    /// Returns the active mode (`shape > 1, stride != 0`) with the largest positional weight `pps`.
+    fn max_pps_mode(self, best: Option<F2TailMode>) -> Option<F2TailMode>;
 }
 const impl InsertInverseBits for Nil {
     const STATIC_BINARY: bool = true;
-    fn insert_bits(self, _: &mut BinaryPreimages) {}
+    fn insert_bits(self, _: &mut BinaryPreimages, _: int) {}
+    fn max_pps_mode(self, best: Option<F2TailMode>) -> Option<F2TailMode> {
+        best
+    }
 }
 const impl<
     S: [const] ShapeScalar,
@@ -2099,15 +2123,15 @@ const impl<
     T: [const] InsertInverseBits,
 > InsertInverseBits for Til<ModeTriple<S, F2<D>, P>, T>
 {
-    const STATIC_BINARY: bool = matches!(S::STATIC_VALUE,Some(s) if s.count_ones()==1)
-        && matches!(P::STATIC_VALUE,Some(p) if p.count_ones()==1)
+    const STATIC_BINARY: bool = matches!(S::STATIC_VALUE, Some(s) if is_pow2(s))
+        && matches!(P::STATIC_VALUE, Some(p) if is_pow2(p))
         && T::STATIC_BINARY;
 
-    fn insert_bits(self, basis: &mut BinaryPreimages) {
+    fn insert_bits(self, basis: &mut BinaryPreimages, skip_p: int) {
         let s = self.0.shape.value();
         let d = self.0.stride.value();
         let p = self.0.pps.value();
-        if d != 0 && s > 1 {
+        if d != 0 && s > 1 && p != skip_p {
             // Only the complete low binary field can be varied independently.
             let mut k = 1;
             while k <= s / 2 {
@@ -2115,7 +2139,26 @@ const impl<
                 k = mul(k, 2);
             }
         }
-        self.1.insert_bits(basis);
+        self.1.insert_bits(basis, skip_p);
+    }
+
+    fn max_pps_mode(self, best: Option<F2TailMode>) -> Option<F2TailMode> {
+        let s = self.0.shape.value();
+        let d = self.0.stride.value();
+        let p = self.0.pps.value();
+        let next = if d != 0 && s > 1 {
+            match best {
+                Some(curr) if curr.pps >= p => best,
+                _ => Some(F2TailMode {
+                    shape: s,
+                    stride: d,
+                    pps: p,
+                }),
+            }
+        } else {
+            best
+        };
+        self.1.max_pps_mode(next)
     }
 }
 
@@ -2124,7 +2167,7 @@ const impl<
 pub const trait InvertF2Axis<const BINARY: bool>: FlatTuple {
     type Shape: Shape;
     type Stride: Stride<Self::Shape>;
-    fn invert_f2_axis(self) -> Layout<Self::Shape, Self::Stride>;
+    fn invert_f2_axis(self, domain_tail_size: Option<int>) -> Layout<Self::Shape, Self::Stride>;
 }
 const impl<M> InvertF2Axis<false> for M
 where
@@ -2144,7 +2187,7 @@ where
         <M::Modes as F2RightInverseFold<Int<1>, Layout<Nil, Nil>>>::Stride,
     > as FinalizeRightAxis>::Stride;
 
-    fn invert_f2_axis(self) -> Layout<Self::Shape, Self::Stride> {
+    fn invert_f2_axis(self, _: Option<int>) -> Layout<Self::Shape, Self::Stride> {
         self.inverse_radix()
             .f2_right_inverse_fold(Int, Layout::new(Nil, Nil))
             .finalize_right_axis()
@@ -2165,12 +2208,69 @@ const fn eight<V: [const] Item>(a: &[V; 32], i: usize) -> Bits8<V> {
 const fn binary_tuple<V: [const] Item>(a: &[V; 32]) -> Bits32<V> {
     crate::tuple![eight(a, 0), eight(a, 8), eight(a, 16), eight(a, 24)]
 }
+
+/// Extends a solved binary prefix `0..C` (`C = 2^b`) with the full trailing non-power-of-two mode
+/// when its stride is `F2(C)` and its preimage bit field is disjoint from the prefix preimages.
+const fn trailing_tail_inverse<M: [const] InsertInverseBits>(
+    modes: M,
+    domain_tail_size: Option<int>,
+    binary_bits: usize,
+) -> Option<Layout<Bits32<int>, Bits32<F2<int>>>> {
+    let Some(total_size) = domain_tail_size else {
+        return None;
+    };
+    let Some(tail) = modes.max_pps_mode(None) else {
+        return None;
+    };
+    if tail.shape <= 1 || is_pow2(tail.shape) {
+        return None;
+    }
+    if tail.stride <= 0 || !is_pow2(tail.stride) || tail.pps <= 0 || !is_pow2(tail.pps) {
+        return None;
+    }
+    if !matches!(mul_maybe_overflows(tail.pps, tail.shape), Some(end) if end == total_size) {
+        return None;
+    }
+    let Some(tail_p_mask) = carry_free_mask(tail.shape, tail.pps) else {
+        return None;
+    };
+    let Some(extended_size) = mul_maybe_overflows(tail.stride, tail.shape) else {
+        return None;
+    };
+    if binary_bits >= 31 || extended_size <= (1i32 << binary_bits) {
+        return None;
+    }
+
+    let prefix_bits = (bit_length(tail.stride as uint) - 1) as usize;
+    let mut prefix_basis = BinaryPreimages::new();
+    modes.insert_bits(&mut prefix_basis, tail.pps);
+    let mut shape = [1; 32];
+    let mut stride = [f2(0i32); 32];
+    let mut prefix_mask: uint = 0;
+    let mut j = 0;
+    while j < prefix_bits {
+        let Some(x) = prefix_basis.solve(1 << j) else {
+            return None;
+        };
+        shape[j] = 2;
+        stride[j] = f2(x);
+        prefix_mask |= x as uint;
+        j += 1;
+    }
+    if prefix_mask >= tail.pps as uint || (prefix_mask & tail_p_mask) != 0 {
+        return None;
+    }
+    shape[prefix_bits] = tail.shape;
+    stride[prefix_bits] = f2(tail.pps);
+    Some(Layout::new(binary_tuple(&shape), binary_tuple(&stride)))
+}
+
 const impl<M: [const] InsertInverseBits> InvertF2Axis<true> for M {
     type Shape = Bits32<int>;
     type Stride = Bits32<F2<int>>;
-    fn invert_f2_axis(self) -> Layout<Self::Shape, Self::Stride> {
+    fn invert_f2_axis(self, domain_tail_size: Option<int>) -> Layout<Self::Shape, Self::Stride> {
         let mut basis = BinaryPreimages::new();
-        self.insert_bits(&mut basis);
+        self.insert_bits(&mut basis, 0);
         let mut shape = [1; 32];
         let mut stride = [f2(0i32); 32];
         let mut k = 0;
@@ -2182,6 +2282,9 @@ const impl<M: [const] InsertInverseBits> InvertF2Axis<true> for M {
             stride[k] = f2(x);
             k += 1;
         }
+        if let Some(extended) = trailing_tail_inverse(self, domain_tail_size, k) {
+            return extended;
+        }
         Layout::new(binary_tuple(&shape), binary_tuple(&stride))
     }
 }
@@ -2192,8 +2295,11 @@ where
 {
     type Shape = <M as InvertF2Axis<{ USE_BINARY_BASIS::<M> }>>::Shape;
     type Stride = <M as InvertF2Axis<{ USE_BINARY_BASIS::<M> }>>::Stride;
-    fn invert_sorted_axis(self) -> Layout<Self::Shape, Self::Stride> {
-        self.invert_f2_axis()
+    fn invert_sorted_axis(
+        self,
+        domain_tail_size: Option<int>,
+    ) -> Layout<Self::Shape, Self::Stride> {
+        self.invert_f2_axis(domain_tail_size)
     }
 }
 /// Validates a single-mode `F2` axis for `left_inverse` (`gap == 1`, i.e. stride == `F2(1)`).
@@ -2205,7 +2311,7 @@ const F2_LEFT_UNIT_OK<D: F2Scalar>: bool = match D::STATIC_VALUE {
 /// Compile-time guard restricting `F2` `left_inverse` to unit-gap (`F2(1)`) chains.
 #[doc(hidden)]
 pub const trait ValidF2LeftInverse<const OK: bool> {}
-const impl ValidF2LeftInverse<true> for () {}
+const impl ValidF2LeftInverse<true> for True {}
 
 const impl<S, D, P> InvertSortedAxis<false, { AxisAlgebra::F2 }>
     for Til<ModeTriple<S, F2<D>, P>, Nil>
@@ -2213,12 +2319,12 @@ where
     S: [const] ShapeScalar,
     D: [const] F2Scalar,
     P: [const] ShapeScalar + StrideScalar + Stride<S>,
-    (): [const] ValidF2LeftInverse<{ F2_LEFT_UNIT_OK::<D> }>,
+    True: [const] ValidF2LeftInverse<{ F2_LEFT_UNIT_OK::<D> }>,
 {
     type Shape = S;
     type Stride = P;
 
-    fn invert_sorted_axis(self) -> Layout<S, P> {
+    fn invert_sorted_axis(self, _: Option<int>) -> Layout<S, P> {
         let d = self.0.stride.value();
         assert!(
             d == 1,
@@ -2239,8 +2345,13 @@ pub const trait BuildInverse<const RIGHT: bool, FS: FlatTuple, FD: FlatTuple, FP
 {
     type Shape: Shape;
     type Stride: Stride<Self::Shape>;
-    fn build_inverse(self, flat_s: FS, flat_d: FD, flat_p: FP)
-    -> Layout<Self::Shape, Self::Stride>;
+    fn build_inverse(
+        self,
+        flat_s: FS,
+        flat_d: FD,
+        flat_p: FP,
+        domain_tail_size: Option<int>,
+    ) -> Layout<Self::Shape, Self::Stride>;
 }
 
 const impl<const RIGHT: bool, FS: FlatTuple, FD: FlatTuple, FP: FlatTuple>
@@ -2249,7 +2360,7 @@ const impl<const RIGHT: bool, FS: FlatTuple, FD: FlatTuple, FP: FlatTuple>
     type Shape = Nil;
     type Stride = Nil;
 
-    fn build_inverse(self, _: FS, _: FD, _: FP) -> Layout<Nil, Nil> {
+    fn build_inverse(self, _: FS, _: FD, _: FP, _: Option<int>) -> Layout<Nil, Nil> {
         Layout::new(Nil, Nil)
     }
 }
@@ -2277,11 +2388,12 @@ where
         flat_s: FS,
         flat_d: FD,
         flat_p: FP,
+        domain_tail_size: Option<int>,
     ) -> Layout<Self::Shape, Self::Stride> {
         flat_s
             .filter_inverse_modes(flat_d, flat_p)
             .sort_inverse_modes()
-            .invert_sorted_axis()
+            .invert_sorted_axis(domain_tail_size)
     }
 }
 
@@ -2310,11 +2422,12 @@ where
         flat_s: FS,
         flat_d: FD,
         flat_p: FP,
+        domain_tail_size: Option<int>,
     ) -> Layout<Self::Shape, Self::Stride> {
         flat_s
             .filter_inverse_modes(flat_d, flat_p)
             .sort_inverse_modes()
-            .invert_sorted_axis()
+            .invert_sorted_axis(domain_tail_size)
     }
 }
 
@@ -2336,14 +2449,23 @@ where
         flat_s: FS,
         flat_d: FD,
         flat_p: FP,
+        domain_tail_size: Option<int>,
     ) -> Layout<Self::Shape, Self::Stride> {
-        let head = self.0.build_inverse(flat_s, flat_d, flat_p);
-        let tail = self.1.build_inverse(flat_s, flat_d, flat_p);
+        let head = self
+            .0
+            .build_inverse(flat_s, flat_d, flat_p, domain_tail_size);
+        let tail = self
+            .1
+            .build_inverse(flat_s, flat_d, flat_p, domain_tail_size);
         Layout::new(Til(head.shape, tail.shape), Til(head.stride, tail.stride))
     }
 }
 
 /// Computes the largest right inverse layout $L^{\ddagger}$.
+///
+/// Supports integer and [`F2`] strides (including multi-mode `F2` back-substitution
+/// and binary elimination with optional non-power-of-two tail extension). Mixed integer/`F2`
+/// inverses require binary domain extents and lift output strides to `F2`.
 pub const trait RightInverse: Copy {
     /// Resulting right-inverse [`Layout`] type.
     type Output: Copy;
@@ -2353,6 +2475,10 @@ pub const trait RightInverse: Copy {
 }
 
 /// Computes the left inverse layout $L^{\dagger}$.
+///
+/// Has no binary-elimination path: each [`F2`] codomain axis accepts only a
+/// single active mode with stride `F2(1)`. Mixed integer/`F2` axes invert independently without
+/// binary-extent restrictions or `F2` stride lifting.
 pub const trait LeftInverse: Copy {
     /// Resulting left-inverse [`Layout`] type.
     type Output: Copy;
@@ -2384,6 +2510,7 @@ type BuiltInverseLayout<const RIGHT: bool, S, D> = Layout<
 
 const fn invert_layout<const RIGHT: bool, S, D>(
     layout: Layout<S, D>,
+    domain_tail_size: Option<int>,
 ) -> BuiltInverseLayout<RIGHT, S, D>
 where
     S: Shape + [const] Flatten,
@@ -2410,7 +2537,7 @@ where
     let flat_s = coalesced.shape().flatten();
     let flat_d = coalesced.stride().flatten();
     let flat_p = prefix_product_with(flat_s, Int::<1>);
-    bases.build_inverse(flat_s, flat_d, flat_p)
+    bases.build_inverse(flat_s, flat_d, flat_p, domain_tail_size)
 }
 
 /// Verifies that an F2 preimage can be decoded by the original domain shape.
@@ -2475,10 +2602,14 @@ where
                 "mixed inverse needs disjoint binary domain fields"
             );
         }
+        let domain_tail_size = self.shape.leading_binary_size();
         <BuiltInverseLayout<true, S, D> as ScaleIfNotOne<
             F2<Int<1>>,
             { KEEP_INVERSE::<BuiltInverseLayout<true, S, D>, S> },
-        >>::scale_if_not_one(invert_layout::<true, S, D>(self), f2(Int::<1>))
+        >>::scale_if_not_one(
+            invert_layout::<true, S, D>(self, domain_tail_size),
+            f2(Int::<1>),
+        )
     }
 }
 
@@ -2505,7 +2636,7 @@ where
     type Output = BuiltInverseLayout<false, S, D>;
 
     fn left_inverse(self) -> Self::Output {
-        invert_layout::<false, S, D>(self)
+        invert_layout::<false, S, D>(self, None)
     }
 }
 
@@ -2561,11 +2692,43 @@ impl<S, D> Layout<S, D> {
 }
 
 /// Computes the largest right inverse layout of a [`Layout`] or [`Tiler`].
+///
+/// Every codomain axis must use one stride algebra. Combining integer and [`F2`]
+/// strides on the same axis is a compile-time error.
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::algebra::right_inverse;
+/// use noodle_cute::f2::f2;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::layout::Layout;
+/// use noodle_cute::{int_tuple, tuple};
+///
+/// let _ = right_inverse(Layout::new(
+///     int_tuple![Int::<4>, Int::<4>],
+///     tuple![Int::<1>, f2(Int::<4>)],
+/// ));
+/// ```
 pub const fn right_inverse<A: [const] RightInverse>(a: A) -> A::Output {
     a.right_inverse()
 }
 
 /// Computes the left inverse layout of a [`Layout`] or [`Tiler`].
+///
+/// Each F2 codomain axis supports one active mode with unit stride. A larger
+/// static stride fails at compile time.
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::algebra::left_inverse;
+/// use noodle_cute::f2::f2;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::layout::Layout;
+///
+/// let _ = left_inverse(Layout::new(Int::<8>, f2(Int::<2>)));
+/// ```
 pub const fn left_inverse<A: [const] LeftInverse>(a: A) -> A::Output {
     a.left_inverse()
 }

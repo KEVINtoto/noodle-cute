@@ -13,40 +13,9 @@ use core::cmp::Ordering;
 use std::panic::catch_unwind;
 
 use noodle_cute::integer::*;
-use noodle_cute::{NoodleCuteError, NoodleCuteResult, Result};
 
 const I32_MIN: int = int::MIN;
 const I32_MAX: int = int::MAX;
-
-#[test]
-fn test_error_and_result_trait() {
-    const OK_VAL: int = Result::Ok(42).v();
-    assert_eq!(OK_VAL, 42);
-    assert_eq!(Result::Ok(-7).v(), -7);
-
-    let err_ovf = NoodleCuteError::ArithmeticOverflow;
-    let err_div = NoodleCuteError::DivisionByZero;
-    let err_neg = NoodleCuteError::SignedMinValueOverflow;
-    let err_cast = NoodleCuteError::UnsignedToSignedOutOfRange;
-    assert_eq!(err_ovf.clone(), err_ovf);
-    assert_ne!(err_ovf, err_div);
-    assert_eq!(err_ovf.to_string(), "integer arithmetic overflow");
-    assert_eq!(err_div.to_string(), "integer division by zero");
-    assert_eq!(
-        err_neg.to_string(),
-        "cannot negate or take the absolute value of int::MIN"
-    );
-    assert_eq!(
-        err_cast.to_string(),
-        "unsigned integer is out of range for signed int"
-    );
-
-    let _: &dyn core::error::Error = &err_ovf;
-    assert!(catch_unwind(|| Result::<int>::Err(err_ovf).v()).is_err());
-    assert!(catch_unwind(|| Result::<int>::Err(err_div).v()).is_err());
-    assert!(catch_unwind(|| Result::<int>::Err(err_neg).v()).is_err());
-    assert!(catch_unwind(|| Result::<int>::Err(err_cast).v()).is_err());
-}
 
 #[test]
 fn test_integer_trait_and_representation() {

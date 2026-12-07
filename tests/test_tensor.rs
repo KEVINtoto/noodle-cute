@@ -10,21 +10,24 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use noodle_cute::algebra::{
-    Composition, LogicalDivide, LogicalDivideAt, ZippedDivide, ZippedDivideAt, coalesce,
-    coalesce_extended, coalesce_with_profile, coalesce_z, composition, greatest_common_domain,
-    logical_divide, logical_divide_at, zipped_divide, zipped_divide_at,
+    Composition, LogicalDivide, LogicalDivideAt, ZippedDivide, ZippedDivideAt, blocked_product,
+    coalesce, coalesce_extended, coalesce_with_profile, coalesce_z, composition,
+    greatest_common_domain, logical_divide, logical_divide_at, zipped_divide, zipped_divide_at,
 };
 use noodle_cute::basis::{BasisTerm, ModeEnd, as_tuple, basis_eq};
+use noodle_cute::f2::f2;
 use noodle_cute::integer::{Int, int};
 use noodle_cute::layout::{Layout, is_layout};
-use noodle_cute::shape::{idx2crd, in_bounds};
+use noodle_cute::shape::{Shape, compatible, idx2crd, in_bounds, row_major_idx2crd};
 use noodle_cute::stride::linear_bounds;
-use noodle_cute::swizzle::{Swizzle, f2};
+use noodle_cute::swizzle::Swizzle;
 use noodle_cute::tensor::{
     Accessor, AccessorOffset, CellAccessor, ImplicitAccessor, MutableAccessor, Ptr, SliceAccessor,
     Tensor, TransformAccessor, identity_tensor, is_tensor, local_tile, make_tensor,
 };
-use noodle_cute::tuple::{LeafProfile, Nil, NilProfile, TupleProfile, dice_by, select, slice_by};
+use noodle_cute::tuple::{
+    LeafProfile, Nil, NilProfile, Til, TupleProfile, dice_by, select, slice_by,
+};
 use noodle_cute::{basis_tuple, int_tuple, mode, tuple};
 
 // ------------------------------------------------------------------
@@ -729,6 +732,20 @@ fn test_make_tensor_negative_stride_and_zero_length_bounds() {
 }
 
 #[test]
+fn test_linear_bounds_zero_f2_then_integer() {
+    let zero_f2_first = Layout::new(
+        int_tuple![Int::<4>, Int::<4>],
+        tuple![f2(Int::<0>), Int::<1>],
+    );
+    assert_eq!(zero_f2_first.linear_bounds(), Some((0, 3)));
+    let zero_int_first = Layout::new(
+        int_tuple![Int::<4>, Int::<4>],
+        tuple![Int::<0>, f2(Int::<1>)],
+    );
+    assert_eq!(zero_int_first.linear_bounds(), Some((0, 3)));
+}
+
+#[test]
 fn test_implicit_accessor_root_basis_equality() {
     let root = BasisTerm::<i32, ModeEnd>::new(5);
     assert!(basis_eq(root, 5i32));
@@ -923,11 +940,19 @@ fn test_local_tile_none_keeps_grid_modes() {
         vec![int_tuple![0i32, 6i32], int_tuple![4i32, 6i32]]
     );
 
-    // local_tile(I, (4, 6), ..) == zipped_divide(I, (4, 6))
+    // pycute/tensor.py and docs/05_tensor.md: grid coordinates slice the zipped division.
+    let tiler = int_tuple![Int::<4>, Int::<6>];
+    let divided = zipped_divide(id, tiler);
+    let block = int_tuple![1i32, 1i32];
+    let tile = local_tile(id, tiler, block);
+    assert_eq!(tile, divided(.., block));
+    assert_eq!(tile, local_tile(id, tiler, 3i32));
+    assert!(compatible(&tiler, &tile.shape().get::<0>()));
     assert_eq!(
-        local_tile(id, int_tuple![Int::<4>, Int::<6>], ..),
-        zipped_divide(id, int_tuple![Int::<4>, Int::<6>])
+        as_tuple(tile(tuple!((3i32, 5i32)))),
+        int_tuple![7i32, 11i32]
     );
+    assert_eq!(local_tile(id, tiler, ..), divided);
 }
 
 #[test]
@@ -1090,4 +1115,185 @@ fn test_accessor_bounds_and_overflow_panics() {
     assert!(catch_unwind(AssertUnwindSafe(|| c.load(4i32))).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| c.load(-1i32))).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| make_tensor(c + (-1i32), Int::<2>))).is_err());
+}
+
+#[test]
+fn hierarchical_morton_tensor_coordinates_and_slices() {
+    // docs/GPUMODE_057_CuTe.pdf, p. 28: recursive blocked product builds Morton order.
+    let morton1 = Layout::from_shape(int_tuple![Int::<2>, Int::<2>]);
+    let morton2 = blocked_product(morton1, morton1);
+    let morton3 = blocked_product(morton1, morton2);
+    let a = Tensor::new(ImplicitAccessor::new(Int::<0>), morton3);
+
+    assert_eq!(a(37i32), 49);
+    assert_eq!(a(5i32, 4i32), 49);
+    assert_eq!(a(int_tuple![1i32, 2i32], int_tuple![0i32, 2i32]), 49);
+    assert_eq!(
+        a(int_tuple![(1i32, (0i32, 1i32)), (0i32, (0i32, 1i32))]),
+        49
+    );
+
+    let column = a(.., 2i32);
+    assert_eq!(
+        (0..column.size()).map(|i| column(i)).collect::<Vec<_>>(),
+        [8, 9, 12, 13, 24, 25, 28, 29],
+    );
+    let tile = a(tuple!((.., 1i32), (.., 2i32)));
+    assert_eq!(tile.shape(), int_tuple![Int::<2>, Int::<2>]);
+    assert_eq!([tile(0i32, 0i32), tile(0i32, 1i32)], [36, 38]);
+    assert_eq!([tile(1i32, 0i32), tile(1i32, 1i32)], [37, 39]);
+}
+
+#[test]
+fn thread_value_partition_composes_then_slices() {
+    // docs/GPUMODE_057_CuTe.pdf, pp. 50–55, and docs/GPUMODE_114_PyCuTe.pdf, p. 66.
+    let data = Tensor::new(
+        ImplicitAccessor::new(Int::<0>),
+        Layout::from_shape(int_tuple![Int::<4>, Int::<6>]),
+    );
+    let thread_value = Layout::new(
+        int_tuple![(Int::<2>, Int::<2>), (Int::<2>, Int::<3>)],
+        int_tuple![(Int::<2>, Int::<12>), (Int::<1>, Int::<4>)],
+    );
+    let partitioned = composition(data, thread_value);
+    let expected = [
+        [0, 1, 4, 5, 8, 9],
+        [2, 3, 6, 7, 10, 11],
+        [12, 13, 16, 17, 20, 21],
+        [14, 15, 18, 19, 22, 23],
+    ];
+    for (tid, offsets) in (0..4).zip(expected) {
+        let values = partitioned(tid, ..);
+        assert_eq!(values.size(), 6);
+        assert_eq!(
+            (0..values.size())
+                .map(|vid| values(vid))
+                .collect::<Vec<_>>(),
+            offsets,
+        );
+    }
+}
+
+#[test]
+fn fast_wrapping_tensor_access() {
+    let mut buf = [0i32; 12];
+    let layout = Layout::from_shape_right(int_tuple![3i32, 4i32]);
+    assert!(layout.shape.is_non_negative());
+    let mut t = make_tensor(&mut buf, layout);
+
+    for r in 0..3i32 {
+        for c in 0..4i32 {
+            assert!(t.try_set(int_tuple![r, c], r * 10 + c));
+        }
+    }
+    assert!(!t.try_set(int_tuple![3i32, 0i32], 99));
+    assert!(!t.try_set(int_tuple![-1i32, 0i32], 99));
+    assert_eq!(t.try_get(int_tuple![2i32, 3i32]), Some(23));
+    assert_eq!(t.try_get(int_tuple![2i32, 4i32]), None);
+    assert_eq!(t.get_in_bounds(int_tuple![1i32, 2i32]), 12);
+
+    let row = t.try_slice(tuple!(2i32, ..)).unwrap();
+    assert_eq!(row.get_in_bounds(int_tuple![3i32]), 23);
+    assert!(t.try_slice(tuple!(3i32, ..)).is_none());
+}
+
+#[test]
+fn slicing_retains_empty_axes() {
+    let mut data = [7i32];
+    let layout = Layout::new(int_tuple![0i32, 1i32], int_tuple![1i32, 1i32]);
+    let tensor = Tensor::from_slice_mut(&mut data, layout);
+    let empty = tensor.try_slice(tuple![.., 0i32]).unwrap();
+    assert_eq!(empty.shape(), int_tuple![0i32]);
+    assert_eq!(empty.try_get(int_tuple![0i32]), None);
+    assert_eq!(
+        tensor.slice_in_bounds(tuple![.., 0i32]).shape(),
+        empty.shape()
+    );
+    assert_eq!(data, [7]);
+}
+
+#[test]
+fn validated_layout_supports_reversed_and_empty_slices() {
+    let data = [0i32, 1, 2, 3, 4, 5];
+    let accessor = SliceAccessor::new(&data).offset(3i32);
+    let reversed = Layout::new(int_tuple![2i32, 3i32], int_tuple![-3i32, 1i32]);
+    let view = Tensor::new(accessor, reversed).validate_layout();
+    let row = view.slice_in_bounds(tuple![1i32, ..]);
+    assert_eq!(row.try_get(int_tuple![2i32]), Some(2));
+    assert_eq!(row.try_get(int_tuple![-1i32]), None);
+
+    let empty = Layout::new(int_tuple![0i32, 5i32], int_tuple![1i32, 1i32 << 30]);
+    let empty = Tensor::new(accessor, empty).validate_layout();
+    let slice = empty.try_slice(tuple![.., 4i32]).unwrap();
+    assert_eq!(slice.shape(), int_tuple![0i32]);
+    assert_eq!(slice.accessor.offset_index(), accessor.offset_index());
+    assert_eq!(slice.try_get(int_tuple![0i32]), None);
+}
+
+#[test]
+#[should_panic(expected = "shape extent must be non-negative")]
+fn tensor_try_get_rejects_negative_extents() {
+    let tensor = Tensor::from_slice(&[7i32], Layout::new(-1i32, 1i32));
+    let _ = tensor.try_get(0i32);
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn tensor_try_get_rejects_wrapping_offsets() {
+    let tensor = Tensor::from_slice(&[7i32], Layout::new(5i32, 1i32 << 30));
+    let _ = tensor.try_get(4i32);
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn tensor_cannot_validate_a_layout_with_wrapping_offsets() {
+    let tensor = Tensor::from_slice(&[7i32], Layout::new(5i32, 1i32 << 30));
+    let _ = tensor.validate_layout();
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn tensor_try_slice_rejects_wrapping_offsets() {
+    let tensor = Tensor::from_slice(
+        &[7i32],
+        Layout::new(int_tuple![5i32, 1i32], int_tuple![1i32 << 30, 1i32]),
+    );
+    let _ = tensor.try_slice(tuple![4i32, ..]);
+}
+
+#[test]
+fn row_major_index_to_coord() {
+    const COORD: Til<int, Til<int, Nil>> = row_major_idx2crd(5, &int_tuple![2, 3]);
+    assert_eq!(COORD, int_tuple![1, 2]);
+    let shape = int_tuple![2i32, 3i32, 4i32];
+    let mut flat = 0u32;
+    for i in 0..2 {
+        for j in 0..3 {
+            for k in 0..4 {
+                assert_eq!(row_major_idx2crd(flat, &shape), int_tuple![i, j, k]);
+                flat += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn row_major_index_rejects_coordinates_outside_domain() {
+    let shape = int_tuple![2i32, (3i32, 4i32)];
+    assert!(catch_unwind(|| row_major_idx2crd(u32::MAX, &shape)).is_err());
+    assert!(catch_unwind(|| row_major_idx2crd(24u32, &shape)).is_err());
+    assert!(catch_unwind(|| row_major_idx2crd(0u32, &int_tuple![2i32, 0i32])).is_err());
+    assert!(catch_unwind(|| row_major_idx2crd(0u32, &int_tuple![2i32, -1i32])).is_err());
+    assert_eq!(row_major_idx2crd(0u32, &Nil), Nil);
+    assert!(catch_unwind(|| row_major_idx2crd(1u32, &Nil)).is_err());
+}
+
+#[test]
+fn row_major_index_spans_the_unsigned_domain() {
+    use noodle_cute::integer::uint;
+    let shape = int_tuple![65536, 65536];
+    assert_eq!(
+        row_major_idx2crd(uint::MAX, &shape),
+        int_tuple![65535, 65535]
+    );
 }

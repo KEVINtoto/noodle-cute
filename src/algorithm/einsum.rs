@@ -24,7 +24,7 @@
 //!   `(A, B, C)`, and dispatches to [`reference::gemm`](super::reference::gemm).
 //! - [`einsum!`](crate::einsum!): Convenience macro expanding
 //!   `einsum!("a,b->c", a, b, &mut c)` to
-//!   `einsum::<{ parse_einsum("a,b->c") }>(a, b, &mut c)`.
+//!   `einsum::<{ parse_einsum("a,b->c") }, _, _, _>(a, b, &mut c)`.
 //!
 //! # Usage
 //!
@@ -84,9 +84,18 @@
 //! let mut c = make_tensor(&mut c_buf, int_tuple![Int::<3>, Int::<4>]);
 //! einsum!("mk,nk->mn", a, b, &mut c);
 //! ```
+//!
+//! # Notes
+//!
+//! - Every label must appear in at least two of `(A, B, C)` and at most once per operand;
+//!   operand ranks are checked at compile time, while shared-label extent mismatches fail at
+//!   compile time for static shapes and panic at runtime for dynamic shapes.
+//! - Operands are folded into zero-copy rank-3 `(M, K, L)`, `(N, K, L)`, and `(M, N, L)`
+//!   views sharing the original accessors and accumulated in place (`C += A * B`).
 
 use core::marker::ConstParamTy;
 
+use crate::True;
 use crate::integer::{INCREASE, Int, int};
 use crate::layout::{Concatenation, Layout, LayoutBase, make_layout};
 use crate::shape::Shape;
@@ -194,12 +203,7 @@ const fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-const fn collect_operand(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    dup_msg: &'static str,
-) -> ([u8; MAX_EINSUM_RANK], usize) {
+const fn collect_operand(bytes: &[u8], start: usize, end: usize) -> ([u8; MAX_EINSUM_RANK], usize) {
     let mut out = [0u8; MAX_EINSUM_RANK];
     let mut len = 0usize;
     let mut i = start;
@@ -212,9 +216,7 @@ const fn collect_operand(
         assert!(b.is_ascii_alphanumeric(), "einsum: invalid mode label");
         let mut j = 0;
         while j < len {
-            if out[j] == b {
-                panic!("{}", dup_msg);
-            }
+            assert!(out[j] != b, "einsum: repeated label within an operand");
             j += 1;
         }
         assert!(
@@ -284,20 +286,9 @@ pub const fn parse_einsum(subscripts: &str) -> EinsumSpec {
         None => panic!("einsum: expected exactly two ','-separated inputs"),
     };
 
-    let (a_modes, a_len) =
-        collect_operand(bytes, 0, comma, "einsum: repeated label within operand A");
-    let (b_modes, b_len) = collect_operand(
-        bytes,
-        comma + 1,
-        arrow,
-        "einsum: repeated label within operand B",
-    );
-    let (c_modes, c_len) = collect_operand(
-        bytes,
-        arrow + 2,
-        bytes.len(),
-        "einsum: repeated label within operand C",
-    );
+    let (a_modes, a_len) = collect_operand(bytes, 0, comma);
+    let (b_modes, b_len) = collect_operand(bytes, comma + 1, arrow);
+    let (c_modes, c_len) = collect_operand(bytes, arrow + 2, bytes.len());
 
     // Collect unique labels in first-appearance order across A + B + C.
     let mut order = [0u8; MAX_EINSUM_LABELS];
@@ -495,64 +486,83 @@ pub const GROUP_INDEX<const G: FoldGroup, const POS: int>: int = G.indices[POS a
 #[doc(hidden)]
 pub const GROUP_DONE<const G: FoldGroup, const POS: int>: bool = POS >= G.len;
 
+/// Concrete marker type used to dispatch internal `einsum` folding traits without
+/// blanket `impl<L> ... for L` implementations, avoiding trait-solver overhead during
+/// `rustdoc` blanket-impl synthesis.
+#[doc(hidden)]
+pub struct EinsumEval;
+
 /// Collects sub-layouts at `G.indices[POS..G.len]` into a tuple chain for [`make_layout`].
 #[doc(hidden)]
-pub const trait CollectGroupModes<const G: FoldGroup, const POS: int, const DONE: bool>:
-    Copy
-{
+pub const trait CollectGroupModes<L: Copy, const G: FoldGroup, const POS: int, const DONE: bool> {
     type Output: [const] Tuple;
-    fn collect_group_modes(&self) -> Self::Output;
+    fn collect_group_modes(layout: &L) -> Self::Output;
 }
 
-const impl<L: Copy, const G: FoldGroup, const POS: int> CollectGroupModes<G, POS, true> for L {
+const impl<L: Copy, const G: FoldGroup, const POS: int> CollectGroupModes<L, G, POS, true>
+    for EinsumEval
+{
     type Output = Nil;
 
-    fn collect_group_modes(&self) -> Nil {
+    fn collect_group_modes(_: &L) -> Nil {
         Nil
     }
 }
 
-const impl<L, const G: FoldGroup, const POS: int> CollectGroupModes<G, POS, false> for L
+const impl<L, const G: FoldGroup, const POS: int> CollectGroupModes<L, G, POS, false> for EinsumEval
 where
-    L: Copy
-        + [const] Get<{ GROUP_INDEX::<G, POS> }>
-        + [const] CollectGroupModes<G, { INCREASE::<POS> }, { GROUP_DONE::<G, { INCREASE::<POS> }> }>,
+    L: Copy + [const] Get<{ GROUP_INDEX::<G, POS> }>,
+    EinsumEval: [const] CollectGroupModes<
+            L,
+            G,
+            { INCREASE::<POS> },
+            { GROUP_DONE::<G, { INCREASE::<POS> }> },
+        >,
 {
     type Output = Til<
         GetOutput<L, { GROUP_INDEX::<G, POS> }>,
-        <L as CollectGroupModes<
+        <EinsumEval as CollectGroupModes<
+            L,
             G,
             { INCREASE::<POS> },
             { GROUP_DONE::<G, { INCREASE::<POS> }> },
         >>::Output,
     >;
 
-    fn collect_group_modes(&self) -> Self::Output {
+    fn collect_group_modes(layout: &L) -> Self::Output {
         Til(
-            Get::<{ GROUP_INDEX::<G, POS> }>::get(self),
-            self.collect_group_modes(),
+            Get::<{ GROUP_INDEX::<G, POS> }>::get(layout),
+            <EinsumEval as CollectGroupModes<
+                L,
+                G,
+                { INCREASE::<POS> },
+                { GROUP_DONE::<G, { INCREASE::<POS> }> },
+            >>::collect_group_modes(layout),
         )
     }
 }
 
 /// Folds one [`FoldGroup`] of a [`Layout`] into a single mode sub-layout.
 #[doc(hidden)]
-pub const trait EvalFoldGroup<const G: FoldGroup, const KIND: FoldGroupKind>: Copy {
+pub const trait EvalFoldGroup<L: Copy, const G: FoldGroup, const KIND: FoldGroupKind> {
     type Shape: Shape;
     type Stride: Stride<Self::Shape>;
-    fn eval_fold_group(&self) -> Layout<Self::Shape, Self::Stride>;
+    fn eval_fold_group(layout: &L) -> Layout<Self::Shape, Self::Stride>;
 }
 
-const impl<L: Copy, const G: FoldGroup> EvalFoldGroup<G, { FoldGroupKind::Empty }> for L {
+const impl<L: Copy, const G: FoldGroup> EvalFoldGroup<L, G, { FoldGroupKind::Empty }>
+    for EinsumEval
+{
     type Shape = Int<1>;
     type Stride = Int<0>;
 
-    fn eval_fold_group(&self) -> Layout<Int<1>, Int<0>> {
+    fn eval_fold_group(_: &L) -> Layout<Int<1>, Int<0>> {
         Layout::new(Int::<1>, Int::<0>)
     }
 }
 
-const impl<L, const G: FoldGroup, S, D> EvalFoldGroup<G, { FoldGroupKind::Single }> for L
+const impl<L, const G: FoldGroup, S, D> EvalFoldGroup<L, G, { FoldGroupKind::Single }>
+    for EinsumEval
 where
     L: Copy + [const] Get<{ GROUP_INDEX::<G, 0> }, Output = Layout<S, D>>,
     S: Shape,
@@ -561,30 +571,35 @@ where
     type Shape = S;
     type Stride = D;
 
-    fn eval_fold_group(&self) -> Layout<S, D> {
-        Get::<{ GROUP_INDEX::<G, 0> }>::get(self)
+    fn eval_fold_group(layout: &L) -> Layout<S, D> {
+        Get::<{ GROUP_INDEX::<G, 0> }>::get(layout)
     }
 }
 
-const impl<L, const G: FoldGroup> EvalFoldGroup<G, { FoldGroupKind::Multi }> for L
+const impl<L, const G: FoldGroup> EvalFoldGroup<L, G, { FoldGroupKind::Multi }> for EinsumEval
 where
-    L: Copy + [const] CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>,
-    <L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output: [const] Concatenation,
+    L: Copy,
+    EinsumEval: [const] CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>,
+    <EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output:
+        [const] Concatenation,
 {
-    type Shape =
-        <<L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Shape;
-    type Stride =
-        <<L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Stride;
+    type Shape = <<EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Shape;
+    type Stride = <<EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Stride;
 
-    fn eval_fold_group(&self) -> Layout<Self::Shape, Self::Stride> {
-        make_layout(self.collect_group_modes())
+    fn eval_fold_group(layout: &L) -> Layout<Self::Shape, Self::Stride> {
+        make_layout(<EinsumEval as CollectGroupModes<
+            L,
+            G,
+            0,
+            { GROUP_DONE::<G, 0> },
+        >>::collect_group_modes(layout))
     }
 }
 
 /// Compile-time guard verifying an operand's rank matches the label count in `einsum`.
 #[doc(hidden)]
 pub const trait ValidRankMatch<const MATCH: bool> {}
-const impl ValidRankMatch<true> for () {}
+const impl ValidRankMatch<true> for True {}
 
 #[doc(hidden)]
 pub const RANK_MATCHES<S: Shape, const EXPECTED: int>: bool = S::RANK == EXPECTED;
@@ -597,8 +612,10 @@ pub const FOLD_G2<const F: OperandFold>: FoldGroup = F.g2;
 #[doc(hidden)]
 pub const FOLD_RANK<const F: OperandFold>: int = F.expected_rank;
 
-type FoldGroupShape<L, const G: FoldGroup> = <L as EvalFoldGroup<G, { GROUP_KIND::<G> }>>::Shape;
-type FoldGroupStride<L, const G: FoldGroup> = <L as EvalFoldGroup<G, { GROUP_KIND::<G> }>>::Stride;
+type FoldGroupShape<L, const G: FoldGroup> =
+    <EinsumEval as EvalFoldGroup<L, G, { GROUP_KIND::<G> }>>::Shape;
+type FoldGroupStride<L, const G: FoldGroup> =
+    <EinsumEval as EvalFoldGroup<L, G, { GROUP_KIND::<G> }>>::Stride;
 
 /// Folds a [`Tensor`] into its canonical rank-3 view per [`OperandFold`] `FOLD`, sharing
 /// the original accessor with zero data copy.
@@ -615,10 +632,20 @@ where
     A: Copy,
     S: Shape,
     D: Stride<S>,
-    (): ValidRankMatch<{ RANK_MATCHES::<S, { FOLD_RANK::<FOLD> }> }>,
-    Layout<S, D>: [const] EvalFoldGroup<{ FOLD_G0::<FOLD> }, { GROUP_KIND::<{ FOLD_G0::<FOLD> }> }>
-        + [const] EvalFoldGroup<{ FOLD_G1::<FOLD> }, { GROUP_KIND::<{ FOLD_G1::<FOLD> }> }>
-        + [const] EvalFoldGroup<{ FOLD_G2::<FOLD> }, { GROUP_KIND::<{ FOLD_G2::<FOLD> }> }>,
+    True: ValidRankMatch<{ RANK_MATCHES::<S, { FOLD_RANK::<FOLD> }> }>,
+    EinsumEval: [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G0::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G0::<FOLD> }> },
+        > + [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G1::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G1::<FOLD> }> },
+        > + [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G2::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G2::<FOLD> }> },
+        >,
 {
     type Output = Tensor<
         A,
@@ -641,15 +668,18 @@ where
     >;
 
     fn fold_operand(self) -> Self::Output {
-        let m0 = <Layout<S, D> as EvalFoldGroup<
+        let m0 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G0::<FOLD> },
             { GROUP_KIND::<{ FOLD_G0::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
-        let m1 = <Layout<S, D> as EvalFoldGroup<
+        let m1 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G1::<FOLD> },
             { GROUP_KIND::<{ FOLD_G1::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
-        let m2 = <Layout<S, D> as EvalFoldGroup<
+        let m2 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G2::<FOLD> },
             { GROUP_KIND::<{ FOLD_G2::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
@@ -749,7 +779,7 @@ where
     GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -790,7 +820,7 @@ where
     GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -829,7 +859,7 @@ where
     GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -873,7 +903,7 @@ where
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
             {
                 STATIC_SIZE_COMPAT::<
                     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -924,12 +954,12 @@ pub const SPEC_B_FOLD<const SPEC: EinsumSpec>: OperandFold = SPEC.b_fold;
 pub const SPEC_C_FOLD<const SPEC: EinsumSpec>: OperandFold = SPEC.c_fold;
 
 /// Binary tensor contraction trait backing [`einsum()`] and [`einsum!`](crate::einsum!).
-pub const trait Einsum<const SPEC: EinsumSpec, B, C> {
+pub trait Einsum<const SPEC: EinsumSpec, B, C> {
     /// Accumulates the binary contraction specified by `SPEC` into `c` in place.
     fn einsum(self, b: B, c: &mut C);
 }
 
-const impl<const SPEC: EinsumSpec, AA, SA, DA, AB, SB, DB, AC, SC, DC>
+impl<const SPEC: EinsumSpec, AA, SA, DA, AB, SB, DB, AC, SC, DC>
     Einsum<SPEC, Tensor<AB, Layout<SB, DB>>, Tensor<AC, Layout<SC, DC>>>
     for Tensor<AA, Layout<SA, DA>>
 where
@@ -942,17 +972,12 @@ where
     DB: Stride<SB>,
     SC: Shape,
     DC: Stride<SC>,
-    Self: [const] FoldOperand<{ SPEC_A_FOLD::<SPEC> }>,
-    Tensor<AB, Layout<SB, DB>>: [const] FoldOperand<{ SPEC_B_FOLD::<SPEC> }>,
-    Tensor<AC, Layout<SC, DC>>: [const] FoldOperand<{ SPEC_C_FOLD::<SPEC> }>,
-    Layout<SA, DA>: [const] CheckEinsumLabels<
-            SPEC,
-            0,
-            { LABEL_ROLE::<SPEC, 0> },
-            Layout<SB, DB>,
-            Layout<SC, DC>,
-        >,
-    <Self as FoldOperand<{ SPEC_A_FOLD::<SPEC> }>>::Output: [const] Gemm<
+    Self: FoldOperand<{ SPEC_A_FOLD::<SPEC> }>,
+    Tensor<AB, Layout<SB, DB>>: FoldOperand<{ SPEC_B_FOLD::<SPEC> }>,
+    Tensor<AC, Layout<SC, DC>>: FoldOperand<{ SPEC_C_FOLD::<SPEC> }>,
+    Layout<SA, DA>:
+        CheckEinsumLabels<SPEC, 0, { LABEL_ROLE::<SPEC, 0> }, Layout<SB, DB>, Layout<SC, DC>>,
+    <Self as FoldOperand<{ SPEC_A_FOLD::<SPEC> }>>::Output: Gemm<
             <Tensor<AB, Layout<SB, DB>> as FoldOperand<{ SPEC_B_FOLD::<SPEC> }>>::Output,
             <Tensor<AC, Layout<SC, DC>> as FoldOperand<{ SPEC_C_FOLD::<SPEC> }>>::Output,
         >,
@@ -968,9 +993,9 @@ where
 
 /// Evaluates an explicit binary tensor contraction according to `SPEC`, accumulating into `c`
 /// (`C += A * B`) via zero-copy folding and [`reference::gemm`](super::reference::gemm).
-pub const fn einsum<const SPEC: EinsumSpec, A, B, C>(a: A, b: B, c: &mut C)
+pub fn einsum<const SPEC: EinsumSpec, A, B, C>(a: A, b: B, c: &mut C)
 where
-    A: [const] Einsum<SPEC, B, C>,
+    A: Einsum<SPEC, B, C>,
 {
     a.einsum(b, c);
 }
