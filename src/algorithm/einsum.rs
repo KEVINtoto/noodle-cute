@@ -486,64 +486,83 @@ pub const GROUP_INDEX<const G: FoldGroup, const POS: int>: int = G.indices[POS a
 #[doc(hidden)]
 pub const GROUP_DONE<const G: FoldGroup, const POS: int>: bool = POS >= G.len;
 
+/// Concrete marker type used to dispatch internal `einsum` folding traits without
+/// blanket `impl<L> ... for L` implementations, avoiding trait-solver overhead during
+/// `rustdoc` blanket-impl synthesis.
+#[doc(hidden)]
+pub struct EinsumEval;
+
 /// Collects sub-layouts at `G.indices[POS..G.len]` into a tuple chain for [`make_layout`].
 #[doc(hidden)]
-pub const trait CollectGroupModes<const G: FoldGroup, const POS: int, const DONE: bool>:
-    Copy
-{
+pub const trait CollectGroupModes<L: Copy, const G: FoldGroup, const POS: int, const DONE: bool> {
     type Output: [const] Tuple;
-    fn collect_group_modes(&self) -> Self::Output;
+    fn collect_group_modes(layout: &L) -> Self::Output;
 }
 
-const impl<L: Copy, const G: FoldGroup, const POS: int> CollectGroupModes<G, POS, true> for L {
+const impl<L: Copy, const G: FoldGroup, const POS: int> CollectGroupModes<L, G, POS, true>
+    for EinsumEval
+{
     type Output = Nil;
 
-    fn collect_group_modes(&self) -> Nil {
+    fn collect_group_modes(_: &L) -> Nil {
         Nil
     }
 }
 
-const impl<L, const G: FoldGroup, const POS: int> CollectGroupModes<G, POS, false> for L
+const impl<L, const G: FoldGroup, const POS: int> CollectGroupModes<L, G, POS, false> for EinsumEval
 where
-    L: Copy
-        + [const] Get<{ GROUP_INDEX::<G, POS> }>
-        + [const] CollectGroupModes<G, { INCREASE::<POS> }, { GROUP_DONE::<G, { INCREASE::<POS> }> }>,
+    L: Copy + [const] Get<{ GROUP_INDEX::<G, POS> }>,
+    EinsumEval: [const] CollectGroupModes<
+            L,
+            G,
+            { INCREASE::<POS> },
+            { GROUP_DONE::<G, { INCREASE::<POS> }> },
+        >,
 {
     type Output = Til<
         GetOutput<L, { GROUP_INDEX::<G, POS> }>,
-        <L as CollectGroupModes<
+        <EinsumEval as CollectGroupModes<
+            L,
             G,
             { INCREASE::<POS> },
             { GROUP_DONE::<G, { INCREASE::<POS> }> },
         >>::Output,
     >;
 
-    fn collect_group_modes(&self) -> Self::Output {
+    fn collect_group_modes(layout: &L) -> Self::Output {
         Til(
-            Get::<{ GROUP_INDEX::<G, POS> }>::get(self),
-            self.collect_group_modes(),
+            Get::<{ GROUP_INDEX::<G, POS> }>::get(layout),
+            <EinsumEval as CollectGroupModes<
+                L,
+                G,
+                { INCREASE::<POS> },
+                { GROUP_DONE::<G, { INCREASE::<POS> }> },
+            >>::collect_group_modes(layout),
         )
     }
 }
 
 /// Folds one [`FoldGroup`] of a [`Layout`] into a single mode sub-layout.
 #[doc(hidden)]
-pub const trait EvalFoldGroup<const G: FoldGroup, const KIND: FoldGroupKind>: Copy {
+pub const trait EvalFoldGroup<L: Copy, const G: FoldGroup, const KIND: FoldGroupKind> {
     type Shape: Shape;
     type Stride: Stride<Self::Shape>;
-    fn eval_fold_group(&self) -> Layout<Self::Shape, Self::Stride>;
+    fn eval_fold_group(layout: &L) -> Layout<Self::Shape, Self::Stride>;
 }
 
-const impl<L: Copy, const G: FoldGroup> EvalFoldGroup<G, { FoldGroupKind::Empty }> for L {
+const impl<L: Copy, const G: FoldGroup> EvalFoldGroup<L, G, { FoldGroupKind::Empty }>
+    for EinsumEval
+{
     type Shape = Int<1>;
     type Stride = Int<0>;
 
-    fn eval_fold_group(&self) -> Layout<Int<1>, Int<0>> {
+    fn eval_fold_group(_: &L) -> Layout<Int<1>, Int<0>> {
         Layout::new(Int::<1>, Int::<0>)
     }
 }
 
-const impl<L, const G: FoldGroup, S, D> EvalFoldGroup<G, { FoldGroupKind::Single }> for L
+const impl<L, const G: FoldGroup, S, D> EvalFoldGroup<L, G, { FoldGroupKind::Single }>
+    for EinsumEval
 where
     L: Copy + [const] Get<{ GROUP_INDEX::<G, 0> }, Output = Layout<S, D>>,
     S: Shape,
@@ -552,23 +571,28 @@ where
     type Shape = S;
     type Stride = D;
 
-    fn eval_fold_group(&self) -> Layout<S, D> {
-        Get::<{ GROUP_INDEX::<G, 0> }>::get(self)
+    fn eval_fold_group(layout: &L) -> Layout<S, D> {
+        Get::<{ GROUP_INDEX::<G, 0> }>::get(layout)
     }
 }
 
-const impl<L, const G: FoldGroup> EvalFoldGroup<G, { FoldGroupKind::Multi }> for L
+const impl<L, const G: FoldGroup> EvalFoldGroup<L, G, { FoldGroupKind::Multi }> for EinsumEval
 where
-    L: Copy + [const] CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>,
-    <L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output: [const] Concatenation,
+    L: Copy,
+    EinsumEval: [const] CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>,
+    <EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output:
+        [const] Concatenation,
 {
-    type Shape =
-        <<L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Shape;
-    type Stride =
-        <<L as CollectGroupModes<G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Stride;
+    type Shape = <<EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Shape;
+    type Stride = <<EinsumEval as CollectGroupModes<L, G, 0, { GROUP_DONE::<G, 0> }>>::Output as Concatenation>::Stride;
 
-    fn eval_fold_group(&self) -> Layout<Self::Shape, Self::Stride> {
-        make_layout(self.collect_group_modes())
+    fn eval_fold_group(layout: &L) -> Layout<Self::Shape, Self::Stride> {
+        make_layout(<EinsumEval as CollectGroupModes<
+            L,
+            G,
+            0,
+            { GROUP_DONE::<G, 0> },
+        >>::collect_group_modes(layout))
     }
 }
 
@@ -588,8 +612,10 @@ pub const FOLD_G2<const F: OperandFold>: FoldGroup = F.g2;
 #[doc(hidden)]
 pub const FOLD_RANK<const F: OperandFold>: int = F.expected_rank;
 
-type FoldGroupShape<L, const G: FoldGroup> = <L as EvalFoldGroup<G, { GROUP_KIND::<G> }>>::Shape;
-type FoldGroupStride<L, const G: FoldGroup> = <L as EvalFoldGroup<G, { GROUP_KIND::<G> }>>::Stride;
+type FoldGroupShape<L, const G: FoldGroup> =
+    <EinsumEval as EvalFoldGroup<L, G, { GROUP_KIND::<G> }>>::Shape;
+type FoldGroupStride<L, const G: FoldGroup> =
+    <EinsumEval as EvalFoldGroup<L, G, { GROUP_KIND::<G> }>>::Stride;
 
 /// Folds a [`Tensor`] into its canonical rank-3 view per [`OperandFold`] `FOLD`, sharing
 /// the original accessor with zero data copy.
@@ -607,9 +633,19 @@ where
     S: Shape,
     D: Stride<S>,
     True: ValidRankMatch<{ RANK_MATCHES::<S, { FOLD_RANK::<FOLD> }> }>,
-    Layout<S, D>: [const] EvalFoldGroup<{ FOLD_G0::<FOLD> }, { GROUP_KIND::<{ FOLD_G0::<FOLD> }> }>
-        + [const] EvalFoldGroup<{ FOLD_G1::<FOLD> }, { GROUP_KIND::<{ FOLD_G1::<FOLD> }> }>
-        + [const] EvalFoldGroup<{ FOLD_G2::<FOLD> }, { GROUP_KIND::<{ FOLD_G2::<FOLD> }> }>,
+    EinsumEval: [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G0::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G0::<FOLD> }> },
+        > + [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G1::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G1::<FOLD> }> },
+        > + [const] EvalFoldGroup<
+            Layout<S, D>,
+            { FOLD_G2::<FOLD> },
+            { GROUP_KIND::<{ FOLD_G2::<FOLD> }> },
+        >,
 {
     type Output = Tensor<
         A,
@@ -632,15 +668,18 @@ where
     >;
 
     fn fold_operand(self) -> Self::Output {
-        let m0 = <Layout<S, D> as EvalFoldGroup<
+        let m0 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G0::<FOLD> },
             { GROUP_KIND::<{ FOLD_G0::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
-        let m1 = <Layout<S, D> as EvalFoldGroup<
+        let m1 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G1::<FOLD> },
             { GROUP_KIND::<{ FOLD_G1::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
-        let m2 = <Layout<S, D> as EvalFoldGroup<
+        let m2 = <EinsumEval as EvalFoldGroup<
+            Layout<S, D>,
             { FOLD_G2::<FOLD> },
             { GROUP_KIND::<{ FOLD_G2::<FOLD> }> },
         >>::eval_fold_group(&self.layout);
