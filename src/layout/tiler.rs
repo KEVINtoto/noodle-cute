@@ -26,16 +26,20 @@
 //!
 //! # Notes
 //!
-//! - An integer extent `N` maps to `Layout<N, E>`; a [`Layout`] leaves its stride unchanged when
-//!   scaled by static `Int<1>` and otherwise scales via [`ScaleStride`].
+//! - [`Nil`] maps to `Layout<Nil, Nil>`; an integer extent `N` maps to `Layout<N, E>`; a [`Layout`]
+//!   leaves its stride unchanged when scaled by static `Int<1>` and otherwise scales via [`ScaleStride`]
+//!   (scaling integer strides by [`F2`] lifts them into `F2`; [`BasisTerm`] and [`BasisCombination`]
+//!   factors are also supported).
 //! - A nested tiler tuple pairs each leaf with a congruent unit basis from
 //!   [`make_basis_like`] and combines child layouts via [`Concatenation`].
-//! - [`coprofile`] yields `Int<0>` for scalar extents and `Nil` for `Nil`.
+//! - [`coprofile`] yields `Int<0>` for scalar extents, `Nil` for `Nil`, and converts tuple tilers
+//!   via [`tiler_to_layout`] first.
 
 use crate::basis::{
     BasisCombination, BasisTerm, BasisTuple, CombAsTuple, MakeBasisLikeOutput,
     MakeBasisLikeTopProfile, make_basis_like,
 };
+use crate::f2::F2;
 use crate::integer::{Int, int};
 use crate::shape::{Shape, ShapeScalar};
 use crate::stride::{Coshape, ScaleStride, Stride, StrideSkeleton};
@@ -116,6 +120,10 @@ pub const trait TilerFactor: Copy {
 const impl TilerFactor for int {}
 const impl<const N: int> TilerFactor for Int<N> {
     const IS_UNIT: bool = N == 1;
+}
+// Scaling by F2(1) lifts integer strides into the F2 algebra.
+const impl<V: Copy> TilerFactor for F2<V> {
+    const IS_UNIT: bool = false;
 }
 const impl<V: Copy, P: Copy> TilerFactor for BasisTerm<V, P> {}
 const impl<T: BasisTuple> TilerFactor for BasisCombination<T> {}

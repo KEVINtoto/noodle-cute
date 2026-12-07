@@ -32,6 +32,7 @@
 //! - [`CommonCoarsening`] falls back to total size when static tuples have incompatible
 //!   modes of equal total size, and panics when sizes disagree or dynamic modes mismatch.
 
+use crate::True;
 use crate::integer::{IS_NON_NEG, Int, int};
 use crate::tuple::{Nil, Til, Tuple};
 
@@ -160,7 +161,7 @@ const impl<L: [const] ShapeScalar, R: [const] ShapeScalar> CommonScalarRefinemen
 const impl<L: [const] ShapeScalar, R: [const] ShapeScalar> CommonScalarRefinement<R, true, false>
     for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<L> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<L> }> }>,
 {
     type Output = Int<{ STATIC_SCALAR_VAL::<L> }>;
     fn refine_scalar(&self, rhs: &R) -> Self::Output {
@@ -175,7 +176,7 @@ where
 const impl<L: [const] ShapeScalar, R: [const] ShapeScalar> CommonScalarRefinement<R, false, true>
     for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<R> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<R> }> }>,
 {
     type Output = Int<{ STATIC_SCALAR_VAL::<R> }>;
     fn refine_scalar(&self, _: &R) -> Self::Output {
@@ -190,7 +191,7 @@ where
 const impl<L: [const] ShapeScalar, R: [const] ShapeScalar> CommonScalarRefinement<R, true, true>
     for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<L> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_SCALAR_VAL::<L> }> }>,
 {
     type Output = Int<{ STATIC_SCALAR_VAL::<L> }>;
     fn refine_scalar(&self, _: &R) -> Self::Output {
@@ -380,7 +381,7 @@ const impl<L: [const] Shape, R: [const] Shape> ScalarMeet<R, false, false> for L
 
 const impl<L: [const] Shape, R: [const] Shape> ScalarMeet<R, true, false> for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<L> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<L> }> }>,
 {
     type Output = Int<{ COARSENED_STATIC_SIZE::<L> }>;
     fn scalar_meet(&self, rhs: &R) -> Self::Output {
@@ -394,7 +395,7 @@ where
 
 const impl<L: [const] Shape, R: [const] Shape> ScalarMeet<R, false, true> for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<R> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<R> }> }>,
 {
     type Output = Int<{ COARSENED_STATIC_SIZE::<R> }>;
     fn scalar_meet(&self, _: &R) -> Self::Output {
@@ -408,7 +409,7 @@ where
 
 const impl<L: Shape, R: Shape> ScalarMeet<R, true, true> for L
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<L> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ COARSENED_STATIC_SIZE::<L> }> }>,
 {
     type Output = Int<{ COARSENED_STATIC_SIZE::<L> }>;
     fn scalar_meet(&self, _: &R) -> Self::Output {

@@ -14,6 +14,8 @@
 //!   - [`SliceAccessor`]: Read-only borrowed slice `&[T]` with flattened signed offset (`Copy`, `const`).
 //!   - [`CellAccessor`]: Safe, `#![no_std]`, `Copy` read/write view over `&[Cell<T>]` (created from
 //!     `&mut [T]` via [`CellAccessor::from_slice_mut`]), supporting simultaneous mutable sub-views.
+//!   - [`ArrayEngine`]: Owned 16-byte-aligned stack array `[T; N]` with bounds-checked element
+//!     access and zero-`unsafe` [`SliceAccessor`] / [`CellAccessor`] view borrowing.
 //!   - [`Ptr`]: Bounds-checked raw pointer `*mut T` into externally owned storage (`Copy`, `unsafe`
 //!     construction via [`Ptr::from_raw`]).
 //!   - [`F2OffsetAccessor`]: Preserves an $\mathbb{F}_2\[x\]$ slicing origin over a memory-backed
@@ -53,13 +55,27 @@
 //!
 //! # Notes
 //!
-//! - All memory-backed accessors flatten chained offsets against their base storage and validate
-//!   the effective index `base_offset + delta` against storage bounds, panicking on out-of-bounds
-//!   access or signed [`int`] overflow.
-//! - Offsetting a memory-backed accessor by an [`F2`] value returns an [`F2OffsetAccessor`]
-//!   that keeps the origin in $\mathbb{F}_2\[x\]$ and flattens further `F2` offsets with XOR.
-//! - `PartialEq` on memory-backed accessors compares effective element addresses (matching
-//!   PyCuTe's pointer equality), while [`ImplicitAccessor`] delegates to [`basis_eq`].
+//! - [`SliceAccessor`], [`CellAccessor`] and [`Ptr`] flatten chained offsets against their base
+//!   storage and validate the effective index `base_offset + delta` against storage bounds,
+//!   panicking on out-of-bounds access or signed [`int`] overflow.
+//! - [`ArrayEngine`] has no base offset: each load/store/`get_ref`/`get_mut` validates
+//!   `0 <= offset < N` directly (panicking on negative, out-of-bounds, or overflowing
+//!   [`int`] offsets), and it does not implement [`AccessorOffset`] or
+//!   [`IntoLinearAccessor`] (borrow a view via [`ArrayEngine::slice_accessor`]/[`ArrayEngine::cell_accessor`]
+//!   or [`Tensor::view`](super::Tensor::view)/[`Tensor::view_mut`](super::Tensor::view_mut) first).
+//! - Offsetting a [`SliceAccessor`], [`CellAccessor`], or [`Ptr`] by an [`F2`] value returns an
+//!   [`F2OffsetAccessor<Self, F2<V>>`], which keeps only the $\mathbb{F}_2\[x\]$ `origin` (any
+//!   prior linear base offset stays in `base`) and combines further [`F2`] offsets with XOR
+//!   (plus zero-offset `Int<0>` / [`Nil`] / [`BasisCombination<Nil>`]; non-zero integer offsets
+//!   are rejected at compile time). On every load/store, the combined [`F2`] offset is converted
+//!   to a linear offset and checked by `base`.
+//! - `PartialEq` on [`SliceAccessor`], [`CellAccessor`], and [`Ptr`] compares effective element
+//!   addresses (`as_ptr()`, matching PyCuTe's pointer equality). [`F2OffsetAccessor`] compares
+//!   `base` and `origin` structurally (supporting heterogeneous [`F2`] scalar equality rather
+//!   than comparing resolved addresses), [`ArrayEngine`] compares its `[T; N]` elements by
+//!   value, [`ImplicitAccessor`] delegates to [`basis_eq`], [`TransformAccessor`] compares
+//!   `accessor` and `transform` structurally, and [`OutOfBoundsAccessor`] compares `tensor`
+//!   and `fill` with `==` and `origin` with [`basis_eq`].
 
 use core::any::type_name;
 use core::cell::Cell;
@@ -69,11 +85,11 @@ use core::ops::Add;
 use crate::basis::{
     BasisCombination, IntoBasisCoord, IntoColexTerms, MergeEq, basis_eq, into_basis_coord,
 };
+use crate::f2::{F2, F2Scalar};
 use crate::integer::{Int, Integer, add, int};
 use crate::layout::Layout;
 use crate::shape::{InBounds, Shape, in_bounds};
 use crate::stride::{Accumulate, Stride};
-use crate::swizzle::{F2, F2Scalar};
 use crate::tuple::Nil;
 
 use super::{Tensor, TensorIndex};
@@ -121,6 +137,7 @@ const impl LinearOffset for Nil {
 }
 
 /// Computes `base_offset + delta` with overflow and bounds checking against `len`.
+#[inline(always)]
 const fn resolve_linear_index<Off: [const] LinearOffset>(
     base_offset: int,
     delta: Off,
@@ -143,7 +160,7 @@ pub const trait AccessorOffset<Off>: AccessorBase {
 }
 
 /// Read-only random-access handle mapping a codomain offset `Off` to a value.
-pub const trait Accessor<Off>: [const] AccessorOffset<Off> {
+pub const trait Accessor<Off>: AccessorBase {
     /// Element type returned by [`load`](Self::load).
     type Item;
 
@@ -302,36 +319,43 @@ const impl<T> AccessorBase for SliceAccessor<'_, T> {}
 
 impl<'a, T> SliceAccessor<'a, T> {
     /// Wraps `base` at offset `0`.
+    #[inline(always)]
     pub const fn new(base: &'a [T]) -> Self {
         Self { base, offset: 0 }
     }
 
     /// Returns the underlying base slice.
+    #[inline(always)]
     pub const fn base(&self) -> &'a [T] {
         self.base
     }
 
     /// Returns `true` iff `self` and `other` share the same base slice pointer.
+    #[inline(always)]
     pub fn same_base(&self, other: &Self) -> bool {
         core::ptr::eq(self.base.as_ptr(), other.base.as_ptr())
     }
 
     /// Returns the accumulated signed element offset from `base`.
+    #[inline(always)]
     pub const fn offset_index(&self) -> int {
         self.offset
     }
 
     /// Returns the effective raw element pointer at the current offset.
+    #[inline(always)]
     pub const fn as_ptr(&self) -> *const T {
         self.base.as_ptr().wrapping_offset(self.offset as isize)
     }
 
     /// Returns the effective byte address of element `0` in this accessor.
+    #[inline(always)]
     pub fn address(&self) -> usize {
         self.as_ptr() as usize
     }
 
     /// Borrows the element at `delta` with bounds checking.
+    #[inline(always)]
     pub const fn get_ref<Off: [const] LinearOffset>(&self, delta: Off) -> &'a T {
         let idx = resolve_linear_index(self.offset, delta, self.base.len());
         &self.base[idx]
@@ -341,6 +365,7 @@ impl<'a, T> SliceAccessor<'a, T> {
 const impl<'a, T, I: [const] Integer> AccessorOffset<I> for SliceAccessor<'a, T> {
     type Output = Self;
 
+    #[inline(always)]
     fn offset(&self, delta: I) -> Self::Output {
         Self {
             base: self.base,
@@ -514,6 +539,7 @@ impl<'a, T> CellAccessor<'a, T> {
 const impl<'a, T, I: [const] Integer> AccessorOffset<I> for CellAccessor<'a, T> {
     type Output = Self;
 
+    #[inline(always)]
     fn offset(&self, delta: I) -> Self::Output {
         Self {
             base: self.base,
@@ -1187,5 +1213,112 @@ impl<T: Display, Fill: Debug, Origin: Display> Display for OutOfBoundsAccessor<T
             "OutOfBoundsAccessor({}, fill={:?}, origin={})",
             self.tensor, self.fill, self.origin
         )
+    }
+}
+
+// ------------------------------------------------------------------
+// ArrayEngine<T, N>
+// ------------------------------------------------------------------
+
+/// Owned 16-byte-aligned stack storage for `N` elements: CuTe `ArrayEngine`.
+///
+/// Alignment to 16 bytes matches upstream `array_aligned`, keeping register fragments
+/// naturally aligned for 128-bit vector loads/stores while remaining `#![no_std]` and
+/// completely safe (zero `unsafe`).
+///
+/// Implements [`Accessor`] and [`MutableAccessor`] for direct complete-coordinate element
+/// reads and writes, but intentionally does not implement [`AccessorOffset`] so slicing an
+/// owning tensor requires borrowing a zero-copy view via [`Tensor::view`](super::Tensor::view)
+/// or [`Tensor::view_mut`](super::Tensor::view_mut).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(16))]
+pub struct ArrayEngine<T, const N: usize>(pub [T; N]);
+
+impl<T: Copy + Default, const N: usize> Default for ArrayEngine<T, N> {
+    fn default() -> Self {
+        Self([T::default(); N])
+    }
+}
+
+const impl<T: Copy, const N: usize> AccessorBase for ArrayEngine<T, N> {}
+
+impl<T, const N: usize> ArrayEngine<T, N> {
+    /// Wraps an existing fixed-size array `data`.
+    pub const fn new(data: [T; N]) -> Self {
+        Self(data)
+    }
+
+    /// Creates an engine filled with copies of `value`.
+    pub const fn splat(value: T) -> Self
+    where
+        T: Copy,
+    {
+        Self([value; N])
+    }
+
+    /// Returns the compile-time element capacity `N`.
+    pub const fn len(&self) -> usize {
+        N
+    }
+
+    /// Returns `true` iff `N == 0`.
+    pub const fn is_empty(&self) -> bool {
+        N == 0
+    }
+
+    /// Borrows the underlying array as an immutable slice.
+    pub const fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    /// Borrows the underlying array as a mutable slice.
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+
+    /// Creates a read-only [`SliceAccessor`] viewing this engine's storage.
+    pub const fn slice_accessor(&self) -> SliceAccessor<'_, T> {
+        SliceAccessor::new(&self.0)
+    }
+
+    /// Creates a safe, `Copy` read/write [`CellAccessor`] viewing this engine's storage.
+    pub fn cell_accessor(&mut self) -> CellAccessor<'_, T> {
+        CellAccessor::from_slice_mut(&mut self.0)
+    }
+
+    /// Borrows the element at `offset` with bounds checking.
+    pub const fn get_ref<Off: [const] LinearOffset>(&self, offset: Off) -> &T {
+        let idx = resolve_linear_index(0, offset, N);
+        &self.0[idx]
+    }
+
+    /// Mutably borrows the element at `offset` with bounds checking.
+    pub const fn get_mut<Off: [const] LinearOffset>(&mut self, offset: Off) -> &mut T {
+        let idx = resolve_linear_index(0, offset, N);
+        &mut self.0[idx]
+    }
+}
+
+const impl<T: Copy, const N: usize, Off: [const] LinearOffset> Accessor<Off> for ArrayEngine<T, N> {
+    type Item = T;
+
+    fn load(&self, offset: Off) -> T {
+        let idx = resolve_linear_index(0, offset, N);
+        self.0[idx]
+    }
+}
+
+const impl<T: Copy, const N: usize, Off: [const] LinearOffset> MutableAccessor<Off>
+    for ArrayEngine<T, N>
+{
+    fn store(&mut self, offset: Off, value: T) {
+        let idx = resolve_linear_index(0, offset, N);
+        self.0[idx] = value;
+    }
+}
+
+impl<T, const N: usize> Display for ArrayEngine<T, N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "ArrayEngine<{}, {}>", type_name::<T>(), N)
     }
 }

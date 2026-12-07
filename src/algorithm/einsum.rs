@@ -24,7 +24,7 @@
 //!   `(A, B, C)`, and dispatches to [`reference::gemm`](super::reference::gemm).
 //! - [`einsum!`](crate::einsum!): Convenience macro expanding
 //!   `einsum!("a,b->c", a, b, &mut c)` to
-//!   `einsum::<{ parse_einsum("a,b->c") }>(a, b, &mut c)`.
+//!   `einsum::<{ parse_einsum("a,b->c") }, _, _, _>(a, b, &mut c)`.
 //!
 //! # Usage
 //!
@@ -84,9 +84,18 @@
 //! let mut c = make_tensor(&mut c_buf, int_tuple![Int::<3>, Int::<4>]);
 //! einsum!("mk,nk->mn", a, b, &mut c);
 //! ```
+//!
+//! # Notes
+//!
+//! - Every label must appear in at least two of `(A, B, C)` and at most once per operand;
+//!   operand ranks are checked at compile time, while shared-label extent mismatches fail at
+//!   compile time for static shapes and panic at runtime for dynamic shapes.
+//! - Operands are folded into zero-copy rank-3 `(M, K, L)`, `(N, K, L)`, and `(M, N, L)`
+//!   views sharing the original accessors and accumulated in place (`C += A * B`).
 
 use core::marker::ConstParamTy;
 
+use crate::True;
 use crate::integer::{INCREASE, Int, int};
 use crate::layout::{Concatenation, Layout, LayoutBase, make_layout};
 use crate::shape::Shape;
@@ -194,12 +203,7 @@ const fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-const fn collect_operand(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    dup_msg: &'static str,
-) -> ([u8; MAX_EINSUM_RANK], usize) {
+const fn collect_operand(bytes: &[u8], start: usize, end: usize) -> ([u8; MAX_EINSUM_RANK], usize) {
     let mut out = [0u8; MAX_EINSUM_RANK];
     let mut len = 0usize;
     let mut i = start;
@@ -212,9 +216,7 @@ const fn collect_operand(
         assert!(b.is_ascii_alphanumeric(), "einsum: invalid mode label");
         let mut j = 0;
         while j < len {
-            if out[j] == b {
-                panic!("{}", dup_msg);
-            }
+            assert!(out[j] != b, "einsum: repeated label within an operand");
             j += 1;
         }
         assert!(
@@ -284,20 +286,9 @@ pub const fn parse_einsum(subscripts: &str) -> EinsumSpec {
         None => panic!("einsum: expected exactly two ','-separated inputs"),
     };
 
-    let (a_modes, a_len) =
-        collect_operand(bytes, 0, comma, "einsum: repeated label within operand A");
-    let (b_modes, b_len) = collect_operand(
-        bytes,
-        comma + 1,
-        arrow,
-        "einsum: repeated label within operand B",
-    );
-    let (c_modes, c_len) = collect_operand(
-        bytes,
-        arrow + 2,
-        bytes.len(),
-        "einsum: repeated label within operand C",
-    );
+    let (a_modes, a_len) = collect_operand(bytes, 0, comma);
+    let (b_modes, b_len) = collect_operand(bytes, comma + 1, arrow);
+    let (c_modes, c_len) = collect_operand(bytes, arrow + 2, bytes.len());
 
     // Collect unique labels in first-appearance order across A + B + C.
     let mut order = [0u8; MAX_EINSUM_LABELS];
@@ -584,7 +575,7 @@ where
 /// Compile-time guard verifying an operand's rank matches the label count in `einsum`.
 #[doc(hidden)]
 pub const trait ValidRankMatch<const MATCH: bool> {}
-const impl ValidRankMatch<true> for () {}
+const impl ValidRankMatch<true> for True {}
 
 #[doc(hidden)]
 pub const RANK_MATCHES<S: Shape, const EXPECTED: int>: bool = S::RANK == EXPECTED;
@@ -615,7 +606,7 @@ where
     A: Copy,
     S: Shape,
     D: Stride<S>,
-    (): ValidRankMatch<{ RANK_MATCHES::<S, { FOLD_RANK::<FOLD> }> }>,
+    True: ValidRankMatch<{ RANK_MATCHES::<S, { FOLD_RANK::<FOLD> }> }>,
     Layout<S, D>: [const] EvalFoldGroup<{ FOLD_G0::<FOLD> }, { GROUP_KIND::<{ FOLD_G0::<FOLD> }> }>
         + [const] EvalFoldGroup<{ FOLD_G1::<FOLD> }, { GROUP_KIND::<{ FOLD_G1::<FOLD> }> }>
         + [const] EvalFoldGroup<{ FOLD_G2::<FOLD> }, { GROUP_KIND::<{ FOLD_G2::<FOLD> }> }>,
@@ -749,7 +740,7 @@ where
     GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -790,7 +781,7 @@ where
     GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -829,7 +820,7 @@ where
     GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }>: [const] LayoutBase,
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
         {
             STATIC_SIZE_COMPAT::<
                 <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -873,7 +864,7 @@ where
     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LB, { LABEL_POS_B::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
     <GetOutput<LC, { LABEL_POS_C::<SPEC, IDX> }> as LayoutBase>::Shape: [const] Shape,
-    (): ValidSizeMatch<
+    True: ValidSizeMatch<
             {
                 STATIC_SIZE_COMPAT::<
                     <GetOutput<LA, { LABEL_POS_A::<SPEC, IDX> }> as LayoutBase>::Shape,
@@ -924,12 +915,12 @@ pub const SPEC_B_FOLD<const SPEC: EinsumSpec>: OperandFold = SPEC.b_fold;
 pub const SPEC_C_FOLD<const SPEC: EinsumSpec>: OperandFold = SPEC.c_fold;
 
 /// Binary tensor contraction trait backing [`einsum()`] and [`einsum!`](crate::einsum!).
-pub const trait Einsum<const SPEC: EinsumSpec, B, C> {
+pub trait Einsum<const SPEC: EinsumSpec, B, C> {
     /// Accumulates the binary contraction specified by `SPEC` into `c` in place.
     fn einsum(self, b: B, c: &mut C);
 }
 
-const impl<const SPEC: EinsumSpec, AA, SA, DA, AB, SB, DB, AC, SC, DC>
+impl<const SPEC: EinsumSpec, AA, SA, DA, AB, SB, DB, AC, SC, DC>
     Einsum<SPEC, Tensor<AB, Layout<SB, DB>>, Tensor<AC, Layout<SC, DC>>>
     for Tensor<AA, Layout<SA, DA>>
 where
@@ -942,17 +933,12 @@ where
     DB: Stride<SB>,
     SC: Shape,
     DC: Stride<SC>,
-    Self: [const] FoldOperand<{ SPEC_A_FOLD::<SPEC> }>,
-    Tensor<AB, Layout<SB, DB>>: [const] FoldOperand<{ SPEC_B_FOLD::<SPEC> }>,
-    Tensor<AC, Layout<SC, DC>>: [const] FoldOperand<{ SPEC_C_FOLD::<SPEC> }>,
-    Layout<SA, DA>: [const] CheckEinsumLabels<
-            SPEC,
-            0,
-            { LABEL_ROLE::<SPEC, 0> },
-            Layout<SB, DB>,
-            Layout<SC, DC>,
-        >,
-    <Self as FoldOperand<{ SPEC_A_FOLD::<SPEC> }>>::Output: [const] Gemm<
+    Self: FoldOperand<{ SPEC_A_FOLD::<SPEC> }>,
+    Tensor<AB, Layout<SB, DB>>: FoldOperand<{ SPEC_B_FOLD::<SPEC> }>,
+    Tensor<AC, Layout<SC, DC>>: FoldOperand<{ SPEC_C_FOLD::<SPEC> }>,
+    Layout<SA, DA>:
+        CheckEinsumLabels<SPEC, 0, { LABEL_ROLE::<SPEC, 0> }, Layout<SB, DB>, Layout<SC, DC>>,
+    <Self as FoldOperand<{ SPEC_A_FOLD::<SPEC> }>>::Output: Gemm<
             <Tensor<AB, Layout<SB, DB>> as FoldOperand<{ SPEC_B_FOLD::<SPEC> }>>::Output,
             <Tensor<AC, Layout<SC, DC>> as FoldOperand<{ SPEC_C_FOLD::<SPEC> }>>::Output,
         >,
@@ -968,9 +954,9 @@ where
 
 /// Evaluates an explicit binary tensor contraction according to `SPEC`, accumulating into `c`
 /// (`C += A * B`) via zero-copy folding and [`reference::gemm`](super::reference::gemm).
-pub const fn einsum<const SPEC: EinsumSpec, A, B, C>(a: A, b: B, c: &mut C)
+pub fn einsum<const SPEC: EinsumSpec, A, B, C>(a: A, b: B, c: &mut C)
 where
-    A: [const] Einsum<SPEC, B, C>,
+    A: Einsum<SPEC, B, C>,
 {
     a.einsum(b, c);
 }

@@ -29,9 +29,11 @@
 //!
 //! # Notes
 //!
-//! - All-zero inputs (`Int<0>`, `BasisCombination::zero()`, `BasisTerm<Int<0>, P>`)
-//!   normalize to `[(Int<0>, ModeEnd)]` in [`basis_repr`] and have path [`ModeEnd`]
-//!   under [`SingleBasis`].
+//! - All-zero inputs (`Int<0>`, `F2<Int<0>>`, `BasisCombination::zero()`,
+//!   `BasisTerm<Int<0>, P>`, `BasisTerm<F2<Int<0>>, P>`) normalize to `[(Int<0>, ModeEnd)]`
+//!   in [`basis_repr`] and have path [`ModeEnd`] under [`SingleBasis`].
+//! - [`unit()`] preserves the element's algebra (`Int<1>` for integer coefficients,
+//!   `F2<Int<1>>` for [`F2`](crate::f2::F2) coefficients) along its path.
 //! - Passing a multi-term [`BasisCombination`] to [`proj`] or [`unit()`] fails at compile time.
 
 use crate::integer::{Int, eq as scalar_eq, int};

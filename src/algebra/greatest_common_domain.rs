@@ -30,7 +30,8 @@
 //!
 //! # Main Interfaces
 //!
-//! - [`IntoGcdShape`] (implemented for [`Layout`] and every [`Shape`])
+//! - [`IntoGcdShape`] (implemented for [`Layout`], [`Tensor`](crate::tensor::Tensor),
+//!   `&Tensor`, and every [`Shape`])
 //! - [`GreatestCommonDomain`] trait (`greatest_common_domain`)
 //! - [`Layout::greatest_common_domain`]
 //! - [`greatest_common_domain`] free function
@@ -62,6 +63,9 @@
 //!
 //! - All input shape leaves must be strictly positive: static zero extents fail at compile time,
 //!   and dynamic zero or negative extents panic at runtime.
+//! - Static `Int<1>` leaves are stripped before walking; when dynamic leaves remain, unused
+//!   trailing slots in the fixed-size output tuple are padded with `(1, 0)` while preserving
+//!   `depth == 1`, `size(R)`, symmetry, and pointwise equivalence.
 //! - Running-offset overflow past `int::MAX` is rejected at compile time for static operands and
 //!   panics at runtime for dynamic operands.
 //!
@@ -93,8 +97,12 @@
 
 use core::marker::ConstParamTy;
 
-use crate::integer::ops::{checked_lcm, divides_product};
-use crate::integer::{IS_NON_NEG, Int, div, gcd, int, lcm, mul, rem};
+use crate::True;
+use crate::array::{ArrayTuple, FLAT_LEAVES_USIZE, ToArray, ToFlatTuple, from_array};
+use crate::integer::{
+    IS_NON_NEG, Int, div, divides_product, gcd, int, lcm, lcm_maybe_overflows, mul,
+    mul_maybe_overflows, rem,
+};
 use crate::layout::Layout;
 use crate::shape::{AssertPositiveShape, Shape, ShapeScalar, ValidShapeExtent};
 use crate::stride::Stride;
@@ -135,7 +143,7 @@ const impl IntoGcdShape for int {
 
 const impl<const N: int> IntoGcdShape for Int<N>
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
 {
     type Shape = Int<N>;
 
@@ -202,79 +210,7 @@ where
     }
 }
 
-/// Copies leaves of a flat shape tuple into a fixed-length `[int; LEN]` array starting at `idx`.
-#[doc(hidden)]
-pub const trait FillIntArray<const LEN: usize>: FlatTuple {
-    fn fill_int_array(self, out: &mut [int; LEN], idx: usize);
-}
-
-const impl<const LEN: usize> FillIntArray<LEN> for Nil {
-    fn fill_int_array(self, _: &mut [int; LEN], _: usize) {}
-}
-
-const impl<H, T, const LEN: usize> FillIntArray<LEN> for Til<H, T>
-where
-    H: [const] ShapeScalar,
-    T: [const] FillIntArray<LEN>,
-{
-    fn fill_int_array(self, out: &mut [int; LEN], idx: usize) {
-        out[idx] = self.0.value();
-        self.1.fill_int_array(out, idx + 1);
-    }
-}
-
-const fn flat_to_int_array<F: [const] FillIntArray<LEN>, const LEN: usize>(flat: F) -> [int; LEN] {
-    let mut arr = [1i32; LEN];
-    flat.fill_int_array(&mut arr, 0);
-    arr
-}
-
-const IS_ZERO_USIZE<const N: usize>: bool = N == 0;
-const DEC_USIZE<const N: usize>: usize = N.saturating_sub(1);
-const FLAT_LEAVES_USIZE<T: Item>: usize = T::LEAVES as usize;
 const GCD_DYNAMIC_SLOTS<FA: Item, FB: Item>: usize = (FA::LEAVES + FB::LEAVES - 1) as usize;
-
-/// Builds a flat `int` tuple of length `LEN` from a fixed-size array slice starting at `idx`.
-#[doc(hidden)]
-pub const trait IntTupleOfLen<const IS_ZERO: bool, const LEN: usize> {
-    type Tuple: [const] Tuple + FlatTuple + [const] Shape + Stride<Self::Tuple>;
-    fn from_array_at<const K: usize>(arr: &[int; K], idx: usize) -> Self::Tuple;
-}
-
-const impl<const LEN: usize> IntTupleOfLen<true, LEN> for () {
-    type Tuple = Nil;
-
-    fn from_array_at<const K: usize>(_: &[int; K], _: usize) -> Nil {
-        Nil
-    }
-}
-
-const impl<const LEN: usize> IntTupleOfLen<false, LEN> for ()
-where
-    (): [const] IntTupleOfLen<{ IS_ZERO_USIZE::<{ DEC_USIZE::<LEN> }> }, { DEC_USIZE::<LEN> }>,
-{
-    type Tuple =
-        Til<
-            int,
-            <() as IntTupleOfLen<
-                { IS_ZERO_USIZE::<{ DEC_USIZE::<LEN> }> },
-                { DEC_USIZE::<LEN> },
-            >>::Tuple,
-        >;
-
-    fn from_array_at<const K: usize>(arr: &[int; K], idx: usize) -> Self::Tuple {
-        Til(
-            arr[idx],
-            <() as IntTupleOfLen<
-                { IS_ZERO_USIZE::<{ DEC_USIZE::<LEN> }> },
-                { DEC_USIZE::<LEN> },
-            >>::from_array_at(arr, idx + 1),
-        )
-    }
-}
-
-type DynamicIntTuple<const LEN: usize> =
-    <() as IntTupleOfLen<{ IS_ZERO_USIZE::<LEN> }, LEN>>::Tuple;
 
 /// Exact `#![no_std]` dynamic GCD walk over remaining positive shape leaf arrays.
 ///
@@ -340,7 +276,10 @@ const fn gcd_dynamic<const M: usize, const N: usize, const K: usize>(
             break;
         }
 
-        match (p_a.checked_mul(a[i]), p_b.checked_mul(b[j])) {
+        match (
+            mul_maybe_overflows(p_a, a[i]),
+            mul_maybe_overflows(p_b, b[j]),
+        ) {
             (Some(ea), Some(eb)) => {
                 let q_a = rem(eb, ea) == 0;
                 let q_b = rem(ea, eb) == 0;
@@ -428,7 +367,7 @@ const fn gcd_step_action<
         return GcdStepAction::Invalid;
     }
 
-    let Ok(lcm_pab) = checked_lcm(p_a, p_b) else {
+    let Some(lcm_pab) = lcm_maybe_overflows(p_a, p_b) else {
         return GcdStepAction::Invalid;
     };
     let r_a = div(lcm_pab, p_a);
@@ -447,28 +386,21 @@ const fn gcd_step_action<
             {
                 return GcdStepAction::EmitAndStop;
             }
-            if rem_a == 1 && rem_b == 1 {
-                return if lcm_pab.checked_mul(g).is_some() {
-                    GcdStepAction::EmitBothDone
-                } else {
-                    GcdStepAction::Invalid
-                };
+            if (rem_a == 1 || rem_b == 1) && mul_maybe_overflows(lcm_pab, g).is_none() {
+                return GcdStepAction::Invalid;
             }
             if rem_a == 1 {
-                return if lcm_pab.checked_mul(g).is_some() {
-                    GcdStepAction::EmitADone
+                return if rem_b == 1 {
+                    GcdStepAction::EmitBothDone
                 } else {
-                    GcdStepAction::Invalid
+                    GcdStepAction::EmitADone
                 };
             }
             if rem_b == 1 {
-                return if lcm_pab.checked_mul(g).is_some() {
-                    GcdStepAction::EmitBDone
-                } else {
-                    GcdStepAction::Invalid
-                };
+                return GcdStepAction::EmitBDone;
             }
-            return if p_a.checked_mul(a).is_some() && p_b.checked_mul(b).is_some() {
+            return if mul_maybe_overflows(p_a, a).is_some() && mul_maybe_overflows(p_b, b).is_some()
+            {
                 GcdStepAction::EmitAdvanceBoth
             } else {
                 GcdStepAction::Invalid
@@ -480,7 +412,7 @@ const fn gcd_step_action<
         return GcdStepAction::Stop;
     }
 
-    match (p_a.checked_mul(a), p_b.checked_mul(b)) {
+    match (mul_maybe_overflows(p_a, a), mul_maybe_overflows(p_b, b)) {
         (Some(ea), Some(eb)) => {
             let q_a = rem(eb, ea) == 0;
             let q_b = rem(ea, eb) == 0;
@@ -553,9 +485,10 @@ const fn static_lcm_or_one<PA: ShapeScalar, PB: ShapeScalar>() -> int {
     let (Some(p_a), Some(p_b)) = (PA::STATIC_VALUE, PB::STATIC_VALUE) else {
         return 1;
     };
-    match checked_lcm(p_a, p_b) {
-        Ok(l) if l > 0 => l,
-        _ => 1,
+    if p_a == 0 || p_b == 0 {
+        1
+    } else {
+        lcm_maybe_overflows(p_a, p_b).unwrap_or(1)
     }
 }
 
@@ -572,7 +505,7 @@ const fn static_gcd_parts<PA: ShapeScalar, PB: ShapeScalar, AH: ShapeScalar, BH:
     if p_a <= 0 || p_b <= 0 || a <= 0 || b <= 0 {
         return (1, 1, 1, 1);
     }
-    let Ok(l) = checked_lcm(p_a, p_b) else {
+    let Some(l) = lcm_maybe_overflows(p_a, p_b) else {
         return (1, 1, 1, 1);
     };
     let r_a = div(l, p_a);
@@ -588,10 +521,7 @@ const fn static_gcd_parts<PA: ShapeScalar, PB: ShapeScalar, AH: ShapeScalar, BH:
     }
     let rem_a = div(qa, g);
     let rem_b = div(qb, g);
-    let next_p = match l.checked_mul(g) {
-        Some(v) => v,
-        None => 1,
-    };
+    let next_p = mul_maybe_overflows(l, g).unwrap_or(1);
     (g, rem_a, rem_b, next_p)
 }
 
@@ -602,10 +532,7 @@ const fn static_end_or_one<P: ShapeScalar, S: ShapeScalar>() -> int {
     if p <= 0 || s <= 0 {
         return 1;
     }
-    match p.checked_mul(s) {
-        Some(v) => v,
-        None => 1,
-    }
+    mul_maybe_overflows(p, s).unwrap_or(1)
 }
 
 const STATIC_LCM<PA: ShapeScalar, PB: ShapeScalar>: int = static_lcm_or_one::<PA, PB>();
@@ -741,8 +668,8 @@ where
     AT: FlatTuple,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
 {
     type Shape = Til<Int<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }>, Nil>;
     type Stride = Til<Int<{ STATIC_LCM::<PA, PB> }>, Nil>;
@@ -761,9 +688,9 @@ where
     AH: ShapeScalar,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
     AT: FlatTuple
         + [const] GcdWalk<
             Int<{ STATIC_NEXT_P::<PA, PB, AH, BH> }>,
@@ -803,10 +730,10 @@ where
     AH: ShapeScalar,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_REM_B::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_REM_B::<PA, PB, AH, BH> }> }>,
     AT: FlatTuple
         + [const] GcdWalk<
             Int<{ STATIC_NEXT_P::<PA, PB, AH, BH> }>,
@@ -847,10 +774,10 @@ where
     AT: FlatTuple,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_REM_A::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_P::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_REM_A::<PA, PB, AH, BH> }> }>,
     Til<Int<{ STATIC_REM_A::<PA, PB, AH, BH> }>, AT>: [const] GcdWalk<
             Int<{ STATIC_NEXT_P::<PA, PB, AH, BH> }>,
             Int<{ STATIC_NEXT_P::<PA, PB, AH, BH> }>,
@@ -889,10 +816,10 @@ where
     AH: ShapeScalar,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GCD_FACTOR::<PA, PB, AH, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_LCM::<PA, PB> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
     AT: FlatTuple
         + [const] GcdWalk<Int<{ STATIC_END::<PA, AH> }>, Int<{ STATIC_END::<PB, BH> }>, BT>,
 {
@@ -920,7 +847,7 @@ where
     AH: ShapeScalar,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
     AT: FlatTuple + [const] GcdWalk<Int<{ STATIC_END::<PA, AH> }>, PB, Til<BH, BT>>,
 {
     type Shape = <AT as GcdWalk<Int<{ STATIC_END::<PA, AH> }>, PB, Til<BH, BT>>>::Shape;
@@ -941,7 +868,7 @@ where
     AT: FlatTuple,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
     Self: [const] GcdWalk<PA, Int<{ STATIC_END::<PB, BH> }>, BT>,
 {
     type Shape = <Self as GcdWalk<PA, Int<{ STATIC_END::<PB, BH> }>, BT>>::Shape;
@@ -961,8 +888,8 @@ where
     AH: ShapeScalar,
     BH: ShapeScalar,
     BT: FlatTuple,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PA, AH> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_END::<PB, BH> }> }>,
     AT: FlatTuple
         + [const] GcdWalk<Int<{ STATIC_END::<PA, AH> }>, Int<{ STATIC_END::<PB, BH> }>, BT>,
 {
@@ -986,33 +913,24 @@ where
     AT: FlatTuple,
     BH: [const] ShapeScalar,
     BT: FlatTuple,
-    Self: [const] FillIntArray<{ FLAT_LEAVES_USIZE::<Self> }>,
-    Til<BH, BT>: [const] FillIntArray<{ FLAT_LEAVES_USIZE::<Til<BH, BT>> }>,
-    (): [const] IntTupleOfLen<
-            { IS_ZERO_USIZE::<{ GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }> },
-            { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> },
-        >,
+    Self: [const] ToArray<int, { FLAT_LEAVES_USIZE::<Self> }>,
+    Til<BH, BT>: [const] ToArray<int, { FLAT_LEAVES_USIZE::<Til<BH, BT>> }>,
+    [int; GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>>]: [const] ToFlatTuple,
+    ArrayTuple<int, { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>:
+        [const] Shape + Stride<ArrayTuple<int, { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>>,
 {
-    type Shape = DynamicIntTuple<{ GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>;
-    type Stride = DynamicIntTuple<{ GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>;
+    type Shape = ArrayTuple<int, { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>;
+    type Stride = ArrayTuple<int, { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }>;
 
     fn gcd_step(self, fb: Til<BH, BT>, p_a: PA, p_b: PB) -> Layout<Self::Shape, Self::Stride> {
-        let a_arr = flat_to_int_array::<Self, { FLAT_LEAVES_USIZE::<Self> }>(self);
-        let b_arr = flat_to_int_array::<Til<BH, BT>, { FLAT_LEAVES_USIZE::<Til<BH, BT>> }>(fb);
+        let a_arr = self.to_array();
+        let b_arr = fb.to_array();
         let (out_s, out_d) = gcd_dynamic::<
             { FLAT_LEAVES_USIZE::<Self> },
             { FLAT_LEAVES_USIZE::<Til<BH, BT>> },
             { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> },
         >(a_arr, b_arr, p_a.value(), p_b.value());
-        let shape = <() as IntTupleOfLen<
-            { IS_ZERO_USIZE::<{ GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }> },
-            { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> },
-        >>::from_array_at(&out_s, 0);
-        let stride = <() as IntTupleOfLen<
-            { IS_ZERO_USIZE::<{ GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> }> },
-            { GCD_DYNAMIC_SLOTS::<Self, Til<BH, BT>> },
-        >>::from_array_at(&out_d, 0);
-        Layout::new(shape, stride)
+        Layout::new(from_array(out_s), from_array(out_d))
     }
 }
 

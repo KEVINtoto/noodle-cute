@@ -13,7 +13,8 @@
 //!   [`slices!`](crate::slices!), and resolved via [`Slice::resolve`].
 //! - [`ResolvedSlice`]: Normalized `(start, step, len)` slice against a concrete dimension.
 //! - [`IntoSlice`]: `const` conversion trait from Rust range types, single indices,
-//!   and bound pairs into unit-step [`Slice`]s.
+//!   and bound pairs into unit-step [`Slice`]s; an existing [`Slice`] is returned unchanged,
+//!   keeping its step.
 //!
 //! # Usage
 //!
@@ -117,9 +118,10 @@ pub struct Slice {
     pub step: int,
 }
 
-/// Const conversion into a unit-step [`Slice`].
+/// Const conversion into a [`Slice`]: unit step for ranges, indices, and bound pairs;
+/// an existing [`Slice`] keeps its step.
 pub const trait IntoSlice {
-    /// Converts `self` into a [`Slice`] with `step = 1`.
+    /// Converts `self` into a [`Slice`] (`step = 1` unless `self` is already a [`Slice`]).
     fn into_slice(self) -> Slice;
 }
 
@@ -250,7 +252,8 @@ const fn wrap_dec_clamped(x: int, dim: int, last: int) -> int {
 }
 
 impl Slice {
-    /// Constructs a [`Slice`] from any const-convertible range or index and explicit `step`.
+    /// Constructs a [`Slice`] from any const-convertible range or index and explicit `step`
+    /// (overriding the step of an existing [`Slice`]).
     pub const fn new<R: [const] IntoSlice>(range: R, step: int) -> Self {
         let s = range.into_slice();
         Self {
@@ -260,7 +263,8 @@ impl Slice {
         }
     }
 
-    /// Constructs a unit-step [`Slice`] from a range, single index, or existing [`Slice`].
+    /// Constructs a unit-step [`Slice`] from a range or single index; an existing [`Slice`]
+    /// is returned unchanged, keeping its step.
     pub const fn from_slice<R: [const] IntoSlice>(range: R) -> Self {
         range.into_slice()
     }

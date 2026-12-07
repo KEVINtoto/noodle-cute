@@ -1,4 +1,5 @@
-//! Codomain structural profile (`CodomainProfile`) and codomain shape (`Coshape`, `coshape`).
+//! Codomain structural profile (`CodomainProfile`), codomain shape (`Coshape`, `coshape`),
+//! and linear offset bounds (`LinearBounds`, `linear_bounds`).
 //!
 //! # Main Interfaces
 //!
@@ -7,6 +8,9 @@
 //!   their active paths into a nested [`TupleProfile`](crate::tuple::TupleProfile)).
 //! - [`Coshape`] / [`coshape`]: Computes the bounding codomain [`Shape`] of a congruent
 //!   `(shape, stride)` pair by evaluating the maximum offset and incrementing each leaf by 1.
+//! - [`LinearBounds`] / [`linear_bounds`]: Reachable linear offset interval of a linear
+//!   (integer or [`F2`]) stride; `None` for empty domains. Coordinate-basis
+//!   strides are rejected at compile time.
 //!
 //! # Usage
 //!
@@ -24,17 +28,25 @@
 //!
 //! # Notes
 //!
-//! - [`coshape`] requires positive shape extents (`> 0`) and non-negative maximum offsets.
+//! - [`coshape`] bounds a zero-origin codomain. Every shape extent must be positive (`Nil`
+//!   yields `Int<1>`) and every mode must have non-negative contributions; for [`F2`]
+//!   strides, mode spans combine via bitwise OR and round up to `1 << bit_length(or_of_spans)`.
+//!   Mixing nonzero integer and [`F2`] strides fails at compile time.
+//! - [`linear_bounds`] computes exact `[min, max]` bounds for signed integer strides and the
+//!   enclosing power-of-two-width interval `[0, 2^w - 1]` for [`F2`] strides
+//!   rather than the exact closed interval of reachable values.
 //! - Sparse gaps in active basis paths are padded with `Int<1>` in the resulting coshape.
 
+use crate::True;
 use crate::basis::{
     BasisCoeff, BasisCombination, BasisPath, BasisTerm, BasisTuple, COEFF_IS_STATIC_ZERO,
     CanonicalBasis, CombAsTuple, ComparePath, EQ_MODE, EmitBasisTerm, IntoBasisCombination,
     MergeAdd, Mode, ModeEnd, PATH_ORDER, PathOrdering, SplitModePrefix,
 };
-use crate::integer::ops::bit_length_non_neg;
+use crate::f2::{F2, F2OrOutput, F2OrScalar, F2Scalar, ValidF2Value, clmul};
 use crate::integer::{
-    ArithAdd, INCREASE, IS_NON_NEG, Int, Integer, Sum, add, int, mul, shiftl, sub,
+    ArithAdd, BOTH_STATIC, INCREASE, IS_NON_NEG, Int, Integer, Sum, add, bit_length, bitor, int,
+    mul, shiftl, sub, uint,
 };
 use crate::shape::{Shape, ShapeScalar, ValidShapeExtent};
 use crate::tuple::{Item, Leaf, Nil, Til, Tuple};
@@ -45,8 +57,8 @@ use super::{Stride, StrideMul};
 ///
 /// Derived from the stride's active basis paths, matching [`coshape`] and
 /// [`Layout::coprofile`](crate::layout::Layout::coprofile):
-/// - Integer strides (including multi-mode tuples of integer strides and [`Nil`]) map to 1D
-///   offsets ([`LeafProfile`](crate::tuple::LeafProfile)).
+/// - Integer and [`F2`] strides (including multi-mode tuples of them, [`Nil`],
+///   and [`BasisCombination<Nil>`]) map to 1D offsets ([`LeafProfile`](crate::tuple::LeafProfile)).
 /// - Coordinate basis strides ([`ScaledBasis`](crate::basis::ScaledBasis), [`BasisCombination`],
 ///   and tuples containing them) merge their active basis paths into the multi-dimensional codomain
 ///   [`TupleProfile`](crate::tuple::TupleProfile).
@@ -126,9 +138,29 @@ const impl OffsetExtent for int {
 
 const impl<const N: int> OffsetExtent for Int<N>
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ ADD_ONE_OFFSET::<N> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ ADD_ONE_OFFSET::<N> }> }>,
 {
     type Output = Int<{ ADD_ONE_OFFSET::<N> }>;
+    fn offset_extent(self) -> Self::Output {
+        Int
+    }
+}
+
+const F2_COSHAPE_EXTENT<const N: int>: int = shiftl(1i32, bit_length(N as uint));
+
+const impl OffsetExtent for F2<int> {
+    type Output = int;
+    fn offset_extent(self) -> int {
+        shiftl(1i32, bit_length(self.value() as uint))
+    }
+}
+
+const impl<const N: int> OffsetExtent for F2<Int<N>>
+where
+    True: [const] ValidF2Value<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ F2_COSHAPE_EXTENT::<N> }> }>,
+{
+    type Output = Int<{ F2_COSHAPE_EXTENT::<N> }>;
     fn offset_extent(self) -> Self::Output {
         Int
     }
@@ -158,7 +190,7 @@ const impl MaxCoord for int {
 
 const impl<const N: int> MaxCoord for Int<N>
 where
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<N> }>,
 {
     type Output = Int<{ SUB_ONE_EXTENT::<N> }>;
     fn max_coord(self) -> Self::Output {
@@ -225,6 +257,13 @@ const impl StrideSkeleton for Nil {
 }
 
 const impl<I: Integer> StrideSkeleton for I {
+    type Terms = Nil;
+    fn skeleton_terms(self) -> Nil {
+        Nil
+    }
+}
+
+const impl<V: [const] F2Scalar> StrideSkeleton for F2<V> {
     type Terms = Nil;
     fn skeleton_terms(self) -> Nil {
         Nil
@@ -573,6 +612,31 @@ where
     type Output = Sum<L, R>;
     fn coshape_coeff_accum(self, rhs: R) -> Self::Output {
         add(self, rhs)
+    }
+}
+
+const impl<L, R> CoshapeCoeffAccum<F2<R>> for F2<L>
+where
+    L: [const] F2Scalar + [const] F2OrScalar<R, { BOTH_STATIC::<L, R> }>,
+    R: [const] F2Scalar,
+{
+    type Output = F2<F2OrOutput<L, R>>;
+    fn coshape_coeff_accum(self, rhs: F2<R>) -> Self::Output {
+        crate::f2::f2_or(self, rhs)
+    }
+}
+
+const impl<L: [const] F2Scalar> CoshapeCoeffAccum<Int<0>> for F2<L> {
+    type Output = Self;
+    fn coshape_coeff_accum(self, _: Int<0>) -> Self {
+        self
+    }
+}
+
+const impl<R: [const] F2Scalar> CoshapeCoeffAccum<F2<R>> for Int<0> {
+    type Output = F2<R>;
+    fn coshape_coeff_accum(self, rhs: F2<R>) -> F2<R> {
+        rhs
     }
 }
 
@@ -991,6 +1055,146 @@ where
     }
 }
 
+const impl<V: [const] F2Scalar> CoshapeAccumulate<F2<V>> for Nil {
+    type Output = F2<V>;
+    fn coshape_accumulate(self, rhs: F2<V>) -> F2<V> {
+        rhs
+    }
+}
+
+const impl<V: [const] F2Scalar> CoshapeAccumulate<Nil> for F2<V> {
+    type Output = Self;
+    fn coshape_accumulate(self, _: Nil) -> Self {
+        self
+    }
+}
+
+const impl<V: [const] F2Scalar> CoshapeAccumulate<Int<0>> for F2<V> {
+    type Output = Self;
+    fn coshape_accumulate(self, _: Int<0>) -> Self {
+        self
+    }
+}
+
+const impl<V: [const] F2Scalar> CoshapeAccumulate<F2<V>> for Int<0> {
+    type Output = F2<V>;
+    fn coshape_accumulate(self, rhs: F2<V>) -> F2<V> {
+        rhs
+    }
+}
+
+const impl<L, R> CoshapeAccumulate<F2<R>> for F2<L>
+where
+    L: [const] F2Scalar + [const] F2OrScalar<R, { BOTH_STATIC::<L, R> }>,
+    R: [const] F2Scalar,
+{
+    type Output = F2<F2OrOutput<L, R>>;
+    fn coshape_accumulate(self, rhs: F2<R>) -> Self::Output {
+        self.coshape_coeff_accum(rhs)
+    }
+}
+
+const impl<V: [const] F2Scalar> CoshapeAccumulate<BasisCombination<Nil>> for F2<V> {
+    type Output = Self;
+    fn coshape_accumulate(self, _: BasisCombination<Nil>) -> Self {
+        self
+    }
+}
+
+const impl<V: [const] F2Scalar> CoshapeAccumulate<F2<V>> for BasisCombination<Nil> {
+    type Output = F2<V>;
+    fn coshape_accumulate(self, rhs: F2<V>) -> F2<V> {
+        rhs
+    }
+}
+
+const impl<V: BasisCoeff, P: Copy> CoshapeAccumulate<BasisTerm<V, P>> for F2<Int<0>> {
+    type Output = BasisTerm<V, P>;
+    fn coshape_accumulate(self, rhs: BasisTerm<V, P>) -> Self::Output {
+        rhs
+    }
+}
+
+const impl<V: BasisCoeff, P: Copy> CoshapeAccumulate<F2<Int<0>>> for BasisTerm<V, P> {
+    type Output = Self;
+    fn coshape_accumulate(self, _: F2<Int<0>>) -> Self::Output {
+        self
+    }
+}
+
+const impl<H, T> CoshapeAccumulate<BasisCombination<Til<H, T>>> for F2<Int<0>>
+where
+    H: Copy,
+    T: BasisTuple,
+    Til<H, T>: BasisTuple,
+{
+    type Output = BasisCombination<Til<H, T>>;
+    fn coshape_accumulate(self, rhs: BasisCombination<Til<H, T>>) -> Self::Output {
+        rhs
+    }
+}
+
+const impl<H, T> CoshapeAccumulate<F2<Int<0>>> for BasisCombination<Til<H, T>>
+where
+    H: Copy,
+    T: BasisTuple,
+    Til<H, T>: BasisTuple,
+{
+    type Output = Self;
+    fn coshape_accumulate(self, _: F2<Int<0>>) -> Self::Output {
+        self
+    }
+}
+
+/// Verifies each coordinate component of a mode contribution fits a zero-origin codomain.
+#[doc(hidden)]
+pub const trait CoshapeContribution: Copy {
+    /// Rejects contributions reaching below the origin before modes are combined.
+    fn validate(self);
+}
+
+const NONNEGATIVE_CONTRIBUTION<V: BasisCoeff>: bool =
+    !matches!(V::STATIC_CMP_ZERO, Some(core::cmp::Ordering::Less));
+
+const impl<V: [const] BasisCoeff> CoshapeContribution for V
+where
+    True: [const] ValidShapeExtent<{ NONNEGATIVE_CONTRIBUTION::<V> }>,
+{
+    fn validate(self) {
+        assert!(
+            !matches!(self.cmp_zero(), core::cmp::Ordering::Less),
+            "coshape requires non-negative mode contributions",
+        );
+    }
+}
+
+const impl<V: [const] CoshapeContribution, P: Copy> CoshapeContribution for BasisTerm<V, P> {
+    fn validate(self) {
+        self.value.validate();
+    }
+}
+
+const impl CoshapeContribution for Nil {
+    fn validate(self) {}
+}
+
+const impl<H: [const] CoshapeContribution, T: [const] CoshapeContribution> CoshapeContribution
+    for Til<H, T>
+{
+    fn validate(self) {
+        self.0.validate();
+        self.1.validate();
+    }
+}
+
+const impl<T: BasisTuple + [const] CoshapeContribution> CoshapeContribution
+    for BasisCombination<T>
+{
+    fn validate(self) {
+        self.terms().validate();
+    }
+}
+
 /// Folds maximal mode contributions `(s_i - 1) * d_i` via [`CoshapeAccumulate`].
 #[doc(hidden)]
 pub const trait CoshapeInnerProduct<D, Acc = Int<0>>: Copy {
@@ -1009,11 +1213,14 @@ const impl<S, D, Acc> CoshapeInnerProduct<D, Acc> for S
 where
     S: [const] Integer,
     D: [const] StrideMul<S>,
+    D::Output: [const] CoshapeContribution,
     Acc: [const] CoshapeAccumulate<D::Output>,
 {
     type Output = Acc::Output;
     fn coshape_inner_product(self, stride: D, acc: Acc) -> Self::Output {
-        acc.coshape_accumulate(stride.stride_mul(self))
+        let contribution = stride.stride_mul(self);
+        contribution.validate();
+        acc.coshape_accumulate(contribution)
     }
 }
 
@@ -1034,8 +1241,18 @@ where
 
 /// Computes the codomain shape of a layout defined by `(shape, stride)`.
 ///
-/// Requires positive leaf extents in `shape` and non-negative maximum offsets
-/// (e.g., non-negative strides); panics on zero/negative extents, negative offsets, or [`int`] overflow.
+/// Requires positive leaf extents in `shape` (with [`Nil`] yielding `Int<1>`) and
+/// non-negative per-mode offsets along each codomain axis. For [`F2`] strides, leaf spans
+/// `(s_i - 1) * d_i` combine via bitwise OR and map to the bounding extent
+/// `1 << bit_length(or_of_spans)`. Use [`linear_bounds`] for signed linear address ranges.
+/// Static negative mode contributions are rejected during compilation.
+///
+/// ```compile_fail
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{integer::Int, int_tuple, stride::coshape};
+/// let _ = coshape(int_tuple![Int::<2>, Int::<2>], int_tuple![Int::<-1>, Int::<2>]);
+/// ```
 pub const trait Coshape<D: Stride<Self>>: [const] Shape {
     /// Bounding codomain shape type.
     type Output: [const] Shape;
@@ -1085,6 +1302,18 @@ where
 ///     int_tuple![Int::<4>, Int::<1>, Int::<8>]
 /// );
 /// ```
+///
+/// A static codomain bit span of `1 << 31` exceeds [`int::MAX`] and fails at compile time.
+///
+/// ```compile_fail,E0080
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::f2::f2;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::stride::coshape;
+///
+/// let _ = coshape(Int::<2>, f2(Int::<1_073_741_824>));
+/// ```
 pub const fn coshape<S: [const] Coshape<D>, D: Stride<S>>(shape: S, stride: D) -> S::Output {
     shape.coshape(stride)
 }
@@ -1109,6 +1338,7 @@ impl LinearBoundsAcc {
         match self {
             Self::Zero => Self::Integer(lo_d, hi_d),
             Self::Integer(lo, hi) => Self::Integer(add(lo, lo_d), add(hi, hi_d)),
+            Self::F2Mask(0) => Self::Integer(lo_d, hi_d),
             Self::F2Mask(mask) => {
                 assert!(
                     span == 0,
@@ -1124,7 +1354,7 @@ impl LinearBoundsAcc {
     pub const fn push_f2_span(self, span: int) -> Self {
         match self {
             Self::Zero => Self::F2Mask(span),
-            Self::F2Mask(mask) => Self::F2Mask(mask | span),
+            Self::F2Mask(mask) => Self::F2Mask(bitor(mask, span)),
             Self::Integer(0, 0) => Self::F2Mask(span),
             Self::Integer(_, _) => {
                 assert!(
@@ -1143,7 +1373,7 @@ impl LinearBoundsAcc {
             Self::Zero => (0, 0),
             Self::Integer(lo, hi) => (lo, hi),
             Self::F2Mask(mask) => {
-                let bits = bit_length_non_neg(mask);
+                let bits = bit_length(mask as uint);
                 let hi = if bits == 31 {
                     int::MAX
                 } else {
@@ -1178,6 +1408,14 @@ const impl<S: [const] ShapeScalar, I: [const] Integer> LinearBoundsWalk<S> for I
     }
 }
 
+const impl<S: [const] ShapeScalar, V: [const] F2Scalar> LinearBoundsWalk<S> for F2<V> {
+    fn walk_linear_bounds(self, shape: S, acc: LinearBoundsAcc) -> LinearBoundsAcc {
+        let max_c = sub(shape.value(), 1);
+        let span = clmul(max_c, self.value());
+        acc.push_f2_span(span)
+    }
+}
+
 const impl<S: [const] ShapeScalar> LinearBoundsWalk<S> for BasisCombination<Nil> {
     fn walk_linear_bounds(self, _: S, acc: LinearBoundsAcc) -> LinearBoundsAcc {
         acc
@@ -1197,11 +1435,15 @@ where
     }
 }
 
-/// Computes the exact closed `[min_offset, max_offset]` interval reachable by all in-bounds
-/// coordinates of a linear-strided `(shape, stride)` pair, or `None` when the domain is empty.
+/// Computes the `[min_offset, max_offset]` interval enclosing all in-bounds coordinates of a
+/// linear-strided `(shape, stride)` pair, or `None` when the domain is empty.
+///
+/// The interval is exact for integer strides. For [`F2`] strides it is the enclosing
+/// `[0, 2^w - 1]`, where `w` is the bit width of the OR of the carry-less leaf spans.
+/// Nonzero integer and [`F2`] leaves cannot be mixed (panics).
 ///
 /// Unlike [`Coshape`], `LinearBounds`:
-/// - handles negative strides accurately (returning negative `min_offset` when reached);
+/// - handles negative integer strides (returning negative `min_offset` when reached);
 /// - handles zero-extent shapes cleanly (`None` when `shape.has_zero() == true`), while
 ///   preserving `Some((0, 0))` for rank-0 [`Nil`] shapes (which contain 1 coordinate);
 /// - rejects non-linear coordinate-basis strides at compile time.
@@ -1230,6 +1472,9 @@ where
 
 /// Returns the reachable linear offset interval `Some((min_offset, max_offset))` for a
 /// congruent linear `(shape, stride)` pair, or `None` when `shape` has a zero extent.
+///
+/// Exact for integer strides; for [`F2`] strides returns the power-of-two-width enclosing
+/// interval `[0, 2^w - 1]` rather than the exact closed interval (see [`LinearBounds`]).
 pub const fn linear_bounds<S: [const] LinearBounds<D>, D: Stride<S>>(
     shape: S,
     stride: D,

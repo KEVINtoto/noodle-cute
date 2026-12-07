@@ -9,37 +9,42 @@
 //!   constants. Operations between static integers are evaluated at compile time into
 //!   precise `Int<R>` result types.
 //! - **Dynamic Integers ([`int`])**: Native 32-bit signed primitive integer (`i32`).
+//!   [`uint`] (`u32`) is the unsigned companion for indices, counts, and bit masks.
 //! - **Unified Abstraction ([`Integer`], [`StaticInteger`])**: Sealed traits unifying
 //!   value access, compile-time inspection (`STATIC_VALUE`, `IS_STATIC`, `VALUE`),
 //!   and `const` comparisons.
 //! - **Submodules**:
 //!   - [`mod@ops`]: Binary arithmetic (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`),
 //!     `ceil_div`, unary negation (`neg`, `-`), `abs`, `floor_divmod` / `floor_div` /
-//!     `floor_rem`, signed shifts (`shiftl`, `shiftr`), and number-theoretic helpers
-//!     (`gcd`, `lcm`).
+//!     `floor_rem`, bitwise operations (`bitand`, `bitor`, `bitxor`), signed shifts
+//!     (`shiftl`, `shiftr`), and number-theoretic helpers (`gcd`, `lcm`).
 //!   - [`mod@cmp`]: `const` comparisons, three-valued static predicates, and `min` / `max`.
 //!
 //! # Arithmetic & Comparison Rules
 //!
 //! Binary arithmetic ([`add`], [`sub`], [`mul`], [`div`], [`rem`], [`ceil_div`],
-//! [`floor_divmod`], [`min`], [`max`], [`gcd`], [`lcm`]) and unary operations
-//! ([`neg`], [`abs`]) follow consistent representation and overflow rules:
+//! [`floor_div`], [`floor_rem`], [`floor_divmod`], [`min`], [`max`], [`gcd`], [`lcm`]),
+//! bitwise/shift operations ([`bitand`], [`bitor`], [`bitxor`], [`shiftl`], [`shiftr`]),
+//! and unary operations ([`neg`], [`abs`]) follow consistent representation and overflow rules:
 //!
 //! 1. **Static × Static**: Evaluated at compile time into [`Int<R>`]. Invalid static
-//!    results (signed `int` overflow, division by zero, or negating/`abs` of `int::MIN`)
-//!    are compile-time errors.
+//!    results (signed `int` overflow, division by zero, left-shift loss of significant bits
+//!    or shift count `>= 32` for nonzero operands, or negating/`abs` of `int::MIN`) are
+//!    compile-time errors. Bitwise `&`, `|`, `^` and saturating right shifts never overflow.
 //! 2. **Static absorbing / error rules with a dynamic operand**:
 //!    - Dividing or taking the remainder by static `Int<0>` fails at compile time (`E0080`),
 //!      even when the dividend is dynamic.
-//!    - Unconditional absorbing identities (`0 * x`, `x * 0`, `x % 1`, `floor_rem(x, 1)`,
-//!      `lcm(0, x)`, `lcm(x, 0)`, `gcd(±1, x)`, `gcd(x, ±1)`) preserve static `Int<0>` or `Int<1>`.
+//!    - Unconditional absorbing identities preserve a static result: `Int<0>` for `0 * x`,
+//!      `x * 0`, `x % 1`, `floor_rem(x, 1)`, `lcm(0, x)`, `lcm(x, 0)`, `0 & x`, `x & 0`,
+//!      `shiftl(0, s)`, `shiftr(0, s)`; `Int<-1>` for `-1 | x` and `x | -1`; `Int<1>` for
+//!      `gcd(±1, x)` and `gcd(x, ±1)`. `^` has no absorbing element.
 //!    - Static zero dividend with a dynamic divisor (`0 / x`, `0 % x`, `ceil_div(0, x)`,
 //!      `floor_div(0, x)`, `floor_rem(0, x)`) preserves static `Int<0>` while still checking
 //!      `x != 0` at runtime.
 //! 3. **General dynamic / mixed operands**: Evaluated into primitive [`int`]. Operations panic
 //!    on overflow, division by zero, or negating/`abs` of `int::MIN`, in both debug and
 //!    release builds.
-//! 4. **Operators**: `+`, `-`, `*`, `/`, `%`, unary `-` (for [`Int<N>`]), and
+//! 4. **Operators**: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, unary `-` (for [`Int<N>`]), and
 //!    `==`, `!=`, `<`, `<=`, `>`, `>=` (under `#![feature(const_cmp)]`) are overloaded whenever
 //!    at least one operand is [`Int<N>`].
 //!
@@ -72,8 +77,6 @@
 
 use core::fmt::{Display, Formatter};
 
-use crate::{NoodleCuteError, Result};
-
 pub mod cmp;
 pub mod ops;
 
@@ -84,8 +87,9 @@ pub use ops::*;
 #[allow(non_camel_case_types)]
 pub type int = i32;
 
+/// Unsigned 32-bit index, count or bit mask used by device addressing.
 #[allow(non_camel_case_types)]
-pub(crate) type uint = u32;
+pub type uint = u32;
 
 /// A signed integer whose value is known at compile time.
 ///
@@ -132,12 +136,24 @@ mod sealed {
 pub const trait Integer: sealed::SealedInteger + Copy + [const] Ord {
     /// The compile-time constant value if `Self` is static (`Some(N)` for [`Int<N>`], `None` for [`int`]).
     const STATIC_VALUE: Option<int>;
+    /// The value itself when determined by the integer type.
+    #[doc(hidden)]
+    const STATIC_INSTANCE: Option<Self> = None;
 
     /// `true` iff `Self` is a compile-time static integer (`STATIC_VALUE.is_some()`).
     const IS_STATIC: bool = Self::STATIC_VALUE.is_some();
 
     /// Returns the underlying native [`int`] value.
     fn value(self) -> int;
+
+    /// Constructs an integer of this type when it represents `value`.
+    fn from_value(value: int) -> Option<Self> {
+        if matches!(Self::STATIC_VALUE, Some(expected) if expected == value) {
+            Self::STATIC_INSTANCE
+        } else {
+            None
+        }
+    }
 }
 
 const impl Integer for int {
@@ -145,10 +161,15 @@ const impl Integer for int {
     fn value(self) -> int {
         self
     }
+
+    fn from_value(value: int) -> Option<Self> {
+        Some(value)
+    }
 }
 
 const impl<const N: int> Integer for Int<N> {
     const STATIC_VALUE: Option<int> = Some(N);
+    const STATIC_INSTANCE: Option<Self> = Some(Int);
     fn value(self) -> int {
         N
     }
@@ -168,6 +189,7 @@ const impl<const N: int> StaticInteger for Int<N> {
 pub const BOTH_STATIC<A: Integer, B: Integer>: bool = A::IS_STATIC && B::IS_STATIC;
 
 /// Returns `true` when compile-time signed integer `N >= 0`.
+#[doc(hidden)]
 pub const IS_NON_NEG<const N: int>: bool = N >= 0;
 
 pub(crate) const IS_ZERO<const N: int>: bool = N == 0;
@@ -177,11 +199,3 @@ pub(crate) const IS_ONE<const N: int>: bool = N == 1;
 // Saturating step counters for compile-time recursive trait bounds.
 pub(crate) const DECREASE<const N: int>: int = N.saturating_sub(1);
 pub(crate) const INCREASE<const N: int>: int = N.saturating_add(1);
-
-pub(crate) const fn uint_to_int(n: uint) -> Result<int> {
-    if n <= int::MAX as uint {
-        Ok(n as int)
-    } else {
-        Err(NoodleCuteError::ArithmeticOverflow)
-    }
-}

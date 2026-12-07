@@ -43,29 +43,24 @@
 //!   fail at compile time (`E0080`); invalid dynamic results panic in both debug and
 //!   release builds.
 //! - Division/remainder by static `Int<0>` fails at compile time even for dynamic dividends.
-//! - Absorbing identities (`0 * x`, `x * 0`, `x % 1`, `floor_rem(x, 1)`, `lcm(0, x)`,
-//!   `gcd(±1, x)`) preserve static `Int<0>` or `Int<1>`; dividing static `Int<0>` by a
-//!   dynamic divisor preserves `Int<0>` while checking `b != 0` at runtime.
+//! - Absorbing identities preserve a static result with a dynamic operand: `Int<0>` for
+//!   `0 * x`, `x * 0`, `x % 1`, `floor_rem(x, 1)`, `lcm(0, x)`, `lcm(x, 0)`, `0 & x`, `x & 0`,
+//!   `shiftl(0, s)`, `shiftr(0, s)`; `Int<-1>` for `-1 | x` and `x | -1`; `Int<1>` for
+//!   `gcd(±1, x)` and `gcd(x, ±1)`. Dividing static `Int<0>` by a dynamic divisor preserves
+//!   `Int<0>` while checking `b != 0` at runtime.
+//! - `&`, `|`, `^` operate on the two's-complement bits of `int` and never overflow. Shifts
+//!   have no operator overload and use [`shiftl`] / [`shiftr`], where a negative count shifts
+//!   the other way; left shifts (including `shiftr` with negative `s`) fail/panic when
+//!   significant bits are lost or `|s| >= 32` for nonzero operands, while right shifts
+//!   saturate at `31`.
 
 use core::marker::ConstParamTy;
 
-use crate::{NoodleCuteError, NoodleCuteResult, Result, integer::uint};
+use super::{Int, Integer, int, uint};
 
-use super::{Int, Integer, int, uint_to_int};
+const STATIC_NEG_RESULT<const N: int>: int = N.strict_neg();
 
-const fn checked_neg(a: int) -> Result<int> {
-    a.checked_neg()
-        .ok_or(NoodleCuteError::SignedMinValueOverflow)
-}
-
-const fn checked_abs(a: int) -> Result<int> {
-    a.checked_abs()
-        .ok_or(NoodleCuteError::SignedMinValueOverflow)
-}
-
-const STATIC_NEG_RESULT<const N: int>: int = checked_neg(N).v();
-
-const STATIC_ABS_RESULT<const N: int>: int = checked_abs(N).v();
+const STATIC_ABS_RESULT<const N: int>: int = N.strict_abs();
 
 /// Unary negation for CuTe integers (`-x == Int<0> - x`).
 pub const trait ArithNeg: [const] Integer {
@@ -85,7 +80,7 @@ const impl<const N: int> ArithNeg for Int<N> {
 const impl ArithNeg for int {
     type Output = int;
     fn neg(self) -> Self::Output {
-        checked_neg(self).v()
+        self.strict_neg()
     }
 }
 
@@ -140,7 +135,7 @@ const impl<const N: int> ArithAbs for Int<N> {
 const impl ArithAbs for int {
     type Output = int;
     fn abs(self) -> Self::Output {
-        checked_abs(self).v()
+        self.strict_abs()
     }
 }
 
@@ -218,64 +213,44 @@ pub enum ArithDispatch {
     Dynamic = 2,
 }
 
-const fn checked_ceil_div(a: int, b: int) -> Result<int> {
-    if b == 0 {
-        return Err(NoodleCuteError::DivisionByZero);
-    }
-    match (a.checked_div(b), a.checked_rem(b)) {
-        (Some(q), Some(r)) => {
-            if r != 0 && ((r < 0) == (b < 0)) {
-                Ok(q + 1)
-            } else {
-                Ok(q)
-            }
-        }
-        _ => Err(NoodleCuteError::ArithmeticOverflow),
+const fn floor_divmod_values(a: int, b: int) -> (int, int) {
+    let q = a / b;
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        (q - 1, r + b)
+    } else {
+        (q, r)
     }
 }
 
-const fn checked_floor_divmod(a: int, b: int) -> Result<(int, int)> {
-    if b == 0 {
-        return Err(NoodleCuteError::DivisionByZero);
+const fn gcd_magnitude(mut a: uint, mut b: uint) -> uint {
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
-    match (a.checked_div(b), a.checked_rem(b)) {
-        (Some(q), Some(r)) => {
-            if r != 0 && ((r < 0) != (b < 0)) {
-                Ok((q - 1, r + b))
-            } else {
-                Ok((q, r))
-            }
-        }
-        _ => Err(NoodleCuteError::ArithmeticOverflow),
-    }
+    a
 }
 
-const fn checked_gcd(a: int, b: int) -> Result<int> {
-    let mut ua = a.unsigned_abs();
-    let mut ub = b.unsigned_abs();
-    while ub != 0 {
-        let r = ua % ub;
-        ua = ub;
-        ub = r;
-    }
-    uint_to_int(ua)
+/// Returns the signed product, or `None` on overflow.
+pub(crate) const fn mul_maybe_overflows(a: int, b: int) -> Option<int> {
+    a.checked_mul(b)
 }
 
-pub(crate) const fn checked_lcm(a: int, b: int) -> Result<int> {
+/// Returns the least common multiple, or `None` on overflow.
+pub(crate) const fn lcm_maybe_overflows(a: int, b: int) -> Option<int> {
     if a == 0 || b == 0 {
-        return Ok(0);
+        return Some(0);
     }
-    let g = checked_gcd(a, b)?;
-    let q = a.unsigned_abs() / (g as uint);
-    let Some(prod) = q.checked_mul(b.unsigned_abs()) else {
-        return Err(NoodleCuteError::ArithmeticOverflow);
-    };
-    uint_to_int(prod)
+    let a = a.unsigned_abs();
+    let b = b.unsigned_abs();
+    match (a / gcd_magnitude(a, b)).checked_mul(b) {
+        Some(value) if value <= int::MAX as uint => Some(value as int),
+        _ => None,
+    }
 }
 
 /// Returns `true` iff `l * s == r` mathematically without overflowing `int`.
 pub(crate) const fn integer_product_eq(l: int, s: int, r: int) -> bool {
-    matches!(l.checked_mul(s), Some(p) if p == r)
+    matches!(mul_maybe_overflows(l, s), Some(p) if p == r)
 }
 
 /// Returns `true` iff `divisor` divides `p * factor` (for positive inputs) without wider types.
@@ -285,46 +260,68 @@ pub(crate) const fn divides_product(divisor: int, p: int, factor: int) -> bool {
 }
 
 /// Returns the bit length of a non-negative integer (`0 -> 0`, `1 -> 1`, `5 -> 3`).
-pub(crate) const fn bit_length_non_neg(a: int) -> int {
-    assert!(a >= 0, "bit_length requires a non-negative integer");
-    (uint::BITS - (a as uint).leading_zeros()) as int
+pub(crate) const fn bit_length(a: uint) -> int {
+    (uint::BITS - a.leading_zeros()) as int
 }
 
-const fn checked_shl_u(a: int, k: uint) -> Result<int> {
+/// Tests whether `a` is a positive power of two.
+pub(crate) const fn is_pow2(a: int) -> bool {
+    a > 0 && (a as uint).is_power_of_two()
+}
+
+/// Returns the largest power of two no greater than `a`, or zero when `a` is zero.
+pub(crate) const fn bit_floor(a: int) -> int {
+    assert!(a >= 0, "bit_floor requires a non-negative integer");
+    let bits = bit_length(a as uint);
+    if bits == 0 { 0 } else { 1 << (bits - 1) }
+}
+
+const fn shift_left(a: int, k: uint) -> int {
     if a == 0 {
-        return Ok(0);
+        return 0;
     }
-    if k < uint::BITS {
-        let shifted = a.wrapping_shl(k);
-        if (shifted >> k) == a {
-            return Ok(shifted);
+    let shifted = a.wrapping_shl(k);
+    assert!(
+        k < uint::BITS && shifted >> k == a,
+        "integer arithmetic overflow"
+    );
+    shifted
+}
+
+const fn shift_right(a: int, k: uint) -> int {
+    a >> k.min(uint::BITS - 1)
+}
+
+/// Maximum residue of the first `extent` multiples of `stride` modulo a positive radix.
+pub(crate) const fn max_residue(extent: int, stride: int, radix: int) -> int {
+    let step = floor_rem(stride, radix);
+    if step == 0 || extent <= 1 {
+        return 0;
+    }
+    let last = sub(extent, 1);
+    if last <= div(sub(radix, 1), step) {
+        return mul(last, step);
+    }
+    let unit = gcd(radix, step);
+    if extent >= div(radix, unit) {
+        return sub(radix, unit);
+    }
+    let mut residue = 0;
+    let mut high = 0;
+    let mut k = 0;
+    let gap = sub(radix, step);
+    while k < last {
+        residue = if residue >= gap {
+            sub(residue, gap)
+        } else {
+            add(residue, step)
+        };
+        if residue > high {
+            high = residue;
         }
+        k = add(k, 1);
     }
-    Err(NoodleCuteError::ArithmeticOverflow)
-}
-
-const fn checked_shr_u(a: int, k: uint) -> int {
-    if k >= uint::BITS - 1 {
-        if a < 0 { -1 } else { 0 }
-    } else {
-        a >> k
-    }
-}
-
-const fn checked_shiftl(a: int, s: int) -> Result<int> {
-    if s >= 0 {
-        checked_shl_u(a, s as uint)
-    } else {
-        Ok(checked_shr_u(a, s.unsigned_abs()))
-    }
-}
-
-const fn checked_shiftr(a: int, s: int) -> Result<int> {
-    if s >= 0 {
-        Ok(checked_shr_u(a, s as uint))
-    } else {
-        checked_shl_u(a, s.unsigned_abs())
-    }
+    high
 }
 
 /// Integer bit positions a mode can write without introducing carries.
@@ -358,93 +355,33 @@ pub(crate) const fn carry_free_mask(extent: int, stride: int) -> Option<uint> {
     Some(mask)
 }
 
-/// Carry-less (polynomial over GF(2)) multiplication for non-negative `int` operands.
-pub(crate) const fn checked_clmul(a: int, b: int) -> Result<int> {
-    assert!(
-        a >= 0 && b >= 0,
-        "carry-less multiplication requires non-negative operands"
-    );
-    if a == 0 || b == 0 {
-        return Ok(0);
-    }
-    let deg_a = bit_length_non_neg(a) - 1;
-    let deg_b = bit_length_non_neg(b) - 1;
-    if deg_a + deg_b >= (uint::BITS as int - 1) {
-        return Err(NoodleCuteError::ArithmeticOverflow);
-    }
-    let mut res: uint = 0;
-    let mut c: uint = a as uint;
-    let mut v: uint = b as uint;
-    while v != 0 {
-        if (v & 1) != 0 {
-            res ^= c;
-        }
-        v >>= 1;
-        if v != 0 {
-            c <<= 1;
-        }
-    }
-    uint_to_int(res)
-}
-
-/// Carry-less (polynomial over GF(2)) Euclidean division for non-negative `a` and positive `d`.
-pub(crate) const fn checked_cldivmod(a: int, d: int) -> Result<(int, int)> {
-    assert!(a >= 0, "carry-less division requires non-negative dividend");
-    if d == 0 {
-        return Err(NoodleCuteError::DivisionByZero);
-    }
-    assert!(d > 0, "carry-less division requires positive divisor");
-    let deg_d = bit_length_non_neg(d) - 1;
-    let ud = d as uint;
-    let mut q: uint = 0;
-    let mut r: uint = a as uint;
-    while r != 0 {
-        let deg_r = (uint::BITS - r.leading_zeros()) as int - 1;
-        if deg_r < deg_d {
-            break;
-        }
-        let shift = (deg_r - deg_d) as uint;
-        q ^= 1u32 << shift;
-        r ^= ud << shift;
-    }
-    Ok((q as int, r as int))
-}
-
-const fn checked_op(a: int, b: int, op: ArithOp) -> Result<int> {
+const fn eval_op(a: int, b: int, op: ArithOp) -> int {
     match op {
-        ArithOp::Add => a.checked_add(b).ok_or(NoodleCuteError::ArithmeticOverflow),
-        ArithOp::Sub => a.checked_sub(b).ok_or(NoodleCuteError::ArithmeticOverflow),
-        ArithOp::Mul => a.checked_mul(b).ok_or(NoodleCuteError::ArithmeticOverflow),
-        ArithOp::Div => {
-            if b == 0 {
-                Err(NoodleCuteError::DivisionByZero)
-            } else {
-                a.checked_div(b).ok_or(NoodleCuteError::ArithmeticOverflow)
-            }
+        ArithOp::Add => a.strict_add(b),
+        ArithOp::Sub => a.strict_sub(b),
+        ArithOp::Mul => a.strict_mul(b),
+        ArithOp::Div => a / b,
+        ArithOp::Rem => a % b,
+        ArithOp::CeilDiv => {
+            let q = a / b;
+            let r = a % b;
+            q + (r != 0 && ((r < 0) == (b < 0))) as int
         }
-        ArithOp::Rem => {
-            if b == 0 {
-                Err(NoodleCuteError::DivisionByZero)
-            } else {
-                a.checked_rem(b).ok_or(NoodleCuteError::ArithmeticOverflow)
-            }
+        ArithOp::FloorDiv => floor_divmod_values(a, b).0,
+        ArithOp::FloorRem => floor_divmod_values(a, b).1,
+        ArithOp::Gcd => {
+            let g = gcd_magnitude(a.unsigned_abs(), b.unsigned_abs());
+            assert!(g <= int::MAX as uint, "integer arithmetic overflow");
+            g as int
         }
-        ArithOp::CeilDiv => checked_ceil_div(a, b),
-        ArithOp::FloorDiv => match checked_floor_divmod(a, b) {
-            Ok((q, _)) => Ok(q),
-            Err(e) => Err(e),
-        },
-        ArithOp::FloorRem => match checked_floor_divmod(a, b) {
-            Ok((_, r)) => Ok(r),
-            Err(e) => Err(e),
-        },
-        ArithOp::Gcd => checked_gcd(a, b),
-        ArithOp::Lcm => checked_lcm(a, b),
-        ArithOp::BitAnd => Ok(a & b),
-        ArithOp::BitOr => Ok(a | b),
-        ArithOp::BitXor => Ok(a ^ b),
-        ArithOp::ShiftL => checked_shiftl(a, b),
-        ArithOp::ShiftR => checked_shiftr(a, b),
+        ArithOp::Lcm => lcm_maybe_overflows(a, b).expect("integer arithmetic overflow"),
+        ArithOp::BitAnd => a & b,
+        ArithOp::BitOr => a | b,
+        ArithOp::BitXor => a ^ b,
+        ArithOp::ShiftL if b < 0 => shift_right(a, b.unsigned_abs()),
+        ArithOp::ShiftR if b < 0 => shift_left(a, b.unsigned_abs()),
+        ArithOp::ShiftL => shift_left(a, b as uint),
+        ArithOp::ShiftR => shift_right(a, b as uint),
     }
 }
 
@@ -473,9 +410,9 @@ const fn arith_dispatch(a: Option<int>, b: Option<int>, op: ArithOp) -> ArithDis
 const fn static_op_result(a: Option<int>, b: Option<int>, op: ArithOp) -> int {
     use ArithOp::*;
     match (a, b, op) {
-        (Some(a), Some(b), _) => checked_op(a, b, op).v(),
+        (Some(a), Some(b), _) => eval_op(a, b, op),
         (None, Some(0), Div | Rem | CeilDiv | FloorDiv | FloorRem) => {
-            Result::<int>::Err(NoodleCuteError::DivisionByZero).v()
+            panic!("integer division by zero")
         }
         (Some(0), None, Mul | Lcm | BitAnd | ShiftL | ShiftR)
         | (None, Some(0), Mul | Lcm | BitAnd)
@@ -519,9 +456,7 @@ const impl<A: [const] Integer, B: [const] Integer, const OP: ArithOp>
     type Output = Int<0>;
 
     fn apply(self, b: B) -> Self::Output {
-        if b.value() == 0 {
-            Result::<()>::Err(NoodleCuteError::DivisionByZero).v();
-        }
+        assert!(b.value() != 0, "integer division by zero");
         Int
     }
 }
@@ -532,7 +467,7 @@ const impl<A: [const] Integer, B: [const] Integer, const OP: ArithOp>
     type Output = int;
 
     fn apply(self, b: B) -> Self::Output {
-        checked_op(self.value(), b.value(), OP).v()
+        eval_op(self.value(), b.value(), OP)
     }
 }
 
@@ -1027,6 +962,7 @@ where
 }
 
 /// Computes the bitwise AND `a & b`, preserving static `Int<0>` when either operand is `Int<0>`.
+/// Equivalent to the `&` operator.
 pub const fn bitand<A, B>(a: A, b: B) -> BitAndResult<A, B>
 where
     A: [const] Integer + [const] ArithBitAnd<A, B>,
@@ -1036,6 +972,7 @@ where
 }
 
 /// Computes the bitwise OR `a | b`, preserving static `Int<-1>` when either operand is `Int<-1>`.
+/// Equivalent to the `|` operator.
 pub const fn bitor<A, B>(a: A, b: B) -> BitOrResult<A, B>
 where
     A: [const] Integer + [const] ArithBitOr<A, B>,
@@ -1044,7 +981,8 @@ where
     apply_op::<A, B, { ArithOp::BitOr }>(a, b)
 }
 
-/// Computes the bitwise XOR `a ^ b`.
+/// Computes the bitwise XOR `a ^ b` (no absorbing element).
+/// Equivalent to the `^` operator.
 pub const fn bitxor<A, B>(a: A, b: B) -> BitXorResult<A, B>
 where
     A: [const] Integer + [const] ArithBitXor<A, B>,
@@ -1147,42 +1085,3 @@ impl_ops!(
     BitOr bitor BitOr,
     BitXor bitxor BitXor
 );
-
-/// Row-echelon basis for binary-polynomial offsets paired with their domain preimages.
-#[doc(hidden)]
-pub struct BinaryPreimages {
-    offsets: [int; 31],
-    indices: [int; 31],
-}
-impl BinaryPreimages {
-    pub(crate) const fn new() -> Self {
-        Self {
-            offsets: [0; 31],
-            indices: [0; 31],
-        }
-    }
-    pub(crate) const fn insert(&mut self, mut y: int, mut x: int) {
-        while y != 0 {
-            let k = (int::BITS - 1 - y.leading_zeros()) as usize;
-            if self.offsets[k] == 0 {
-                self.offsets[k] = y;
-                self.indices[k] = x;
-                return;
-            }
-            y ^= self.offsets[k];
-            x ^= self.indices[k];
-        }
-    }
-    pub(crate) const fn solve(&self, mut y: int) -> Option<int> {
-        let mut x = 0;
-        while y != 0 {
-            let k = (int::BITS - 1 - y.leading_zeros()) as usize;
-            if self.offsets[k] == 0 {
-                return None;
-            }
-            y ^= self.offsets[k];
-            x ^= self.indices[k];
-        }
-        Some(x)
-    }
-}

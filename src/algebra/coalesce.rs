@@ -12,8 +12,17 @@
 //! - [`coalesce_extended`] / [`Layout::coalesce_extended`]: Extended-domain coalescing
 //!   (`EXTENDED = true`, matching CuTe's `coalesce_z`), preserving the rightmost unit extent
 //!   so $R(i) == A(i)$ holds for every integer $i \in \mathbb{Z}$.
-//! - [`CoalesceExtended`]: Profile-guided extended-domain coalescing preserving outer mode
-//!   boundaries dictated by a structural profile (`LeafProfile`, `NilProfile`, `TupleProfile`).
+//! - [`CoalesceTarget`]: High-level coalescing trait implemented for [`Layout`] and
+//!   [`Tensor`](crate::tensor::Tensor).
+//! - [`CoalesceProfile`] / [`coalesce_with_profile`] / [`Layout::coalesce_with_profile`]:
+//!   Profile-guided coalescing over the coordinate domain (running `Coalesce<true>` followed
+//!   by trailing unit-mode elimination on rank $\ge 2$ subtrees, preserving standalone `1:d`)
+//!   for [`Layout`] and [`Tensor`](crate::tensor::Tensor).
+//! - [`CoalesceExtended`] / [`coalesce_z()`]: Profile-guided extended-domain coalescing
+//!   preserving outer mode boundaries dictated by a structural profile (`LeafProfile`,
+//!   `NilProfile`, `TupleProfile`) for [`Layout`] and [`Tensor`](crate::tensor::Tensor)
+//!   (`Layout` exposes `coalesce_z` via [`CoalesceExtended`] and [`coalesce_z()`], without an
+//!   inherent `Layout::coalesce_z` method).
 //!
 //! # Core Algebraic Rules
 //!
@@ -21,14 +30,17 @@
 //!
 //! 1. **Contiguous Mode Merging**:
 //!    Two adjacent modes $s_a : d_a$ and $s_b : d_b$ merge into $(s_a \cdot s_b) : d_a$
-//!    when $d_a \cdot s_a = d_b$.
+//!    when $d_a \cdot s_a = d_b$ for integer strides, or for [`F2`](crate::f2::F2) strides
+//!    when $d_a = d_b = 0$ or $s_a$ is a power of two with $\mathrm{clmul}(d_a, s_a) = d_b$.
 //! 2. **Size-1 Mode Elimination**:
 //!    Modes with static extent 1 contribute nothing to index calculation ($0 \cdot d = 0$).
 //!    Intermediate unit extents are discarded, allowing their surrounding neighbors to merge:
 //!    $$\text{Layout}((2, 1, 6), (1, 7, 2)) \longrightarrow \text{Layout}(12, 1)$$
 //! 3. **Trailing Size-1 Extents (`EXTENDED`)**:
-//!    - Standard [`Coalesce<false>`] drops trailing size-1 modes.
+//!    - Standard [`Coalesce<false>`] drops trailing size-1 modes (reducing standalone `1:d` to `Nil:Nil`).
 //!    - Extended [`Coalesce<true>`] preserves the rightmost unit extent.
+//!    - [`CoalesceProfile`] runs `Coalesce<true>` and drops a trailing static `Int<1>` only when
+//!      the coalesced subtree has rank $\ge 2$ (preserving standalone `1:d`).
 //! 4. **Coordinate Basis Orthogonality**:
 //!    [`ScaledBasis<V, P>`](type@crate::basis::ScaledBasis) and [`BasisCombination`] strides
 //!    merge only when their paths match term-for-term.
@@ -87,6 +99,8 @@
 //!
 //! - Merged static extents that overflow [`int`] fail at compile time (`E0080`);
 //!   dynamic extent merges or negative dynamic extents panic at runtime.
+//! - [`CoalesceTarget`], [`CoalesceProfile`], and [`CoalesceExtended`] also pass through
+//!   [`Tensor`](crate::tensor::Tensor), coalescing its layout while preserving its accessor.
 
 use core::marker::ConstParamTy;
 
@@ -94,8 +108,8 @@ use crate::basis::{
     BasisCoeff, BasisCombination, BasisPath, BasisTerm, BasisTuple, CoeffAlgebra, ComparePath,
     ModeEnd,
 };
-use crate::integer::ops::{checked_clmul, integer_product_eq};
-use crate::integer::{ArithMul, Int, Product, int, mul, uint};
+use crate::f2::clmul_maybe_overflows;
+use crate::integer::{ArithMul, Int, Product, int, integer_product_eq, is_pow2, mul};
 use crate::layout::Layout;
 use crate::shape::{Shape, ShapeScalar};
 use crate::stride::{Stride, same_path};
@@ -123,9 +137,8 @@ const fn static_coeff_product_eq<S: ShapeScalar, L: BasisCoeff, R: BasisCoeff>()
         // of two and clmul(l, s) == r (avoiding 2 * s - 1 overflow).
         (CoeffAlgebra::F2, CoeffAlgebra::F2) => {
             (l == 0 && r == 0)
-                || (s > 0
-                    && (s as uint).is_power_of_two()
-                    && matches!(checked_clmul(l, s), Ok(p) if p == r))
+                || (is_pow2(s)
+                    && matches!(clmul_maybe_overflows(l, s), Some(product) if product == r))
         }
         (CoeffAlgebra::Integer, CoeffAlgebra::F2) | (CoeffAlgebra::F2, CoeffAlgebra::Integer) => {
             l == 0 && r == 0
@@ -704,8 +717,11 @@ where
     value.coalesce_target()
 }
 
-/// Profile-guided coalescing (`coalesce(obj, profile)`) over the coordinate domain
-/// (dropping trailing unit modes within each `LeafProfile` subtree).
+/// Profile-guided coalescing (`coalesce(obj, profile)`) for a [`Layout`] or
+/// [`Tensor`](crate::tensor::Tensor).
+///
+/// Each `LeafProfile` subtree runs [`Coalesce<true>`] and drops a trailing static `Int<1>`
+/// when the coalesced subtree has rank >= 2 (preserving standalone `1:d`).
 pub const fn coalesce_with_profile<P, T>(value: T) -> T::Output
 where
     T: [const] CoalesceProfile<P>,
@@ -945,7 +961,8 @@ where
 /// Profile-guided extended-domain coalescing (`coalesce_z`).
 ///
 /// Coalesces each leaf subtree under `P` using [`Coalesce<true>`] while preserving outer
-/// mode boundaries defined by [`TupleProfile`].
+/// mode boundaries defined by [`TupleProfile`]. Implemented for [`Layout`] and
+/// [`Tensor`](crate::tensor::Tensor).
 pub const trait CoalesceExtended<P = LeafProfile> {
     /// Resulting profile-preserving coalesced [`Layout`] type.
     type Output;
@@ -1018,11 +1035,12 @@ where
     }
 }
 
-/// Profile-guided standard coalescing (`coalesce(obj, profile)`).
+/// Profile-guided standard coalescing (`coalesce(obj, profile)`) for [`Layout`] and
+/// [`Tensor`](crate::tensor::Tensor).
 ///
-/// Coalesces each leaf subtree under `P` using [`Coalesce<false>`] (dropping trailing unit modes)
-/// while preserving outer mode boundaries defined by [`TupleProfile`] and leaving [`NilProfile`]
-/// subtrees untouched.
+/// Coalesces each leaf subtree under `P` by [`Coalesce<true>`] followed by trailing unit-mode
+/// elimination on rank >= 2 subtrees (preserving standalone `1:d`), while keeping outer mode
+/// boundaries defined by [`TupleProfile`] and leaving [`NilProfile`] subtrees untouched.
 pub const trait CoalesceProfile<P = LeafProfile>: Copy {
     /// Resulting profile-preserving coalesced layout or tensor type.
     type Output: Copy;
@@ -1042,11 +1060,15 @@ where
     Self: Copy,
     S: [const] Flatten,
     D: [const] Flatten,
-    Layout<S::Output, D::Output>: [const] Coalesce<false>,
+    Layout<S::Output, D::Output>: [const] Coalesce<true>,
+    <Layout<S::Output, D::Output> as Coalesce<true>>::Output: [const] DropTrailingUnit,
 {
-    type Output = <Layout<S::Output, D::Output> as Coalesce<false>>::Output;
+    type Output = Layout<
+        <<Layout<S::Output, D::Output> as Coalesce<true>>::Output as DropTrailingUnit>::Shape,
+        <<Layout<S::Output, D::Output> as Coalesce<true>>::Output as DropTrailingUnit>::Stride,
+    >;
     fn coalesce_with_profile(self) -> Self::Output {
-        self.coalesce()
+        self.coalesce_extended().drop_trailing_unit()
     }
 }
 
@@ -1096,8 +1118,8 @@ where
 }
 
 impl<S, D> Layout<S, D> {
-    /// Coalesces `self` mode-by-mode according to profile `P` (dropping trailing unit modes
-    /// inside each `LeafProfile` subtree).
+    /// Coalesces `self` mode-by-mode according to profile `P` (running [`Coalesce<true>`] and
+    /// dropping a trailing static `Int<1>` on rank >= 2 `LeafProfile` subtrees).
     pub const fn coalesce_with_profile<P>(self) -> <Self as CoalesceProfile<P>>::Output
     where
         Self: [const] CoalesceProfile<P>,

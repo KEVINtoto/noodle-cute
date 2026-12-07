@@ -1,0 +1,51 @@
+<body>
+<header class="header">
+  <h1>CuTe Layout Inspector</h1>
+  <label class="dataset"><span class="sr-only">Dataset</span><select id="dataset"></select></label>
+  <nav class="modes" aria-label="View">
+    <button data-mode="mapping" aria-pressed="true">Mapping</button>
+    <button data-mode="tv" aria-pressed="false">Thread / Value</button>
+    <button data-mode="compare" aria-pressed="false">Compare</button>
+  </nav>
+  <button id="export" class="export">Export SVG</button>
+</header>
+<div class="profile" id="profile"></div>
+<section class="toolbar" aria-label="Display options">
+  <label>Color by <select id="color"></select></label>
+  <label id="bank-control">Bank count
+    <select id="banks"><option>8</option><option>16</option><option>32</option></select>
+  </label>
+  <label id="compare-control" hidden>Compare with <select id="comparison"></select></label>
+  <label id="slice-k" hidden>Slice k <input type="number" id="k" min="0" value="0"></label>
+  <label id="slice-p" hidden>Slice p <input type="number" id="p" min="0" value="0"></label>
+  <div class="zoom" aria-label="Zoom">
+    <button id="zoom-out" aria-label="Zoom out">
+      <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12"/></svg>
+    </button>
+    <button id="zoom-reset" aria-label="Reset zoom">100%</button>
+    <button id="zoom-in" aria-label="Zoom in">
+      <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg>
+    </button>
+  </div>
+</section>
+<main class="workspace">
+  <section id="source" class="pane" aria-labelledby="source-title">
+    <h2 id="source-title">Logical coordinates</h2>
+    <div class="viewport" id="source-grid"></div>
+    <div class="paging" id="source-pages"></div>
+  </section>
+  <div class="direction" aria-hidden="true">
+    <svg width="32" height="32" viewBox="0 0 32 32"><path d="M4 16h23m-8-8 8 8-8 8"/></svg>
+  </div>
+  <section id="target" class="pane" aria-labelledby="target-title">
+    <h2 id="target-title">Physical offsets</h2>
+    <div class="viewport" id="target-grid"></div>
+    <div class="paging" id="target-pages"></div>
+  </section>
+  <aside class="inspector" aria-labelledby="selection-title">
+    <h2 id="selection-title">Selection</h2>
+    <div id="selection" aria-live="polite"></div>
+  </aside>
+</main>
+<footer class="legend" id="legend" aria-label="Color and symbol legend"></footer>
+<noscript><p class="message">Enable JavaScript to inspect the exported mappings.</p></noscript>

@@ -1,61 +1,78 @@
 //! Exact hierarchical layout and tensor algebra in Rust (`no_std`).
 //!
-//! The crate is organized in layers from low-level arithmetic primitives up to
-//! hierarchical tuples, sparse coordinate bases, shapes, strides, layouts, and layout algebra:
+//! The crate is organized in layers from arithmetic primitives through
+//! hierarchical layout algebra and tensor algorithms:
 //!
-//! - [`integer`]: Static ([`Int<N>`](integer::Int)) and dynamic ([`int`](integer::int))
-//!   signed integers, `const` comparisons, three-valued static predicates, and checked
-//!   arithmetic.
-//! - [`mod@slice`]: `const`-capable Python-style slice specifications ([`Slice`](slice::Slice),
-//!   [`Bound`](slice::Bound)) and dimension resolution ([`slice!`], [`slices!`]).
-//! - [`mod@tuple`]: Hierarchical tuples ([`Til`](tuple::Til),
-//!   [`Nil`](tuple::Nil)), structural congruence, mode indexing/slicing, restructuring,
+//! - [`integer`]: Static ([`Int<N>`](integer::Int)) and dynamic ([`int`])
+//!   signed integers, `const` comparisons, three-valued static predicates, and arithmetic.
+//! - [`mod@f2`]: Static and dynamic binary polynomials ([`F2`]) with XOR,
+//!   carry-less multiplication, and polynomial division ([`f2!`]).
+//! - [`mod@tuple`], [`mod@slice`], and [`mod@array`]: Hierarchical tuples ([`Tuple`],
+//!   [`Nil`]), structural congruence, mode indexing/slicing, restructuring,
 //!   synchronized multi-tree leaf traversal, and product reductions
-//!   ([`tuple!`], [`int_tuple!`], [`mode!`], [`walk_mode!`]).
+//!   ([`tuple!`], [`int_tuple!`], [`mode!`], [`walk_mode!`]). Python-style slice
+//!   specifications ([`Slice`](slice::Slice), [`Bound`](slice::Bound)) support
+//!   `const` dimension resolution ([`slice!`], [`slices!`]). [`mod@array`] provides
+//!   bidirectional `const` conversions between [`FlatTuple`](tuple::FlatTuple) and
+//!   fixed-length arrays (`[T; N]`).
 //! - [`basis`]: Sparse, path-sorted coordinate tuples and basis vectors
-//!   ([`Basis`](basis::Basis), [`BasisTerm`](basis::BasisTerm),
-//!   [`BasisCombination`](basis::BasisCombination)) with linear arithmetic, zero-padded
+//!   ([`Basis`](basis::Basis), [`BasisTerm`],
+//!   [`BasisCombination`]) with linear arithmetic, zero-padded
 //!   equality, colexicographical ordering, and tuple conversions
 //!   ([`e!`], [`basis_tuple!`]).
-//! - [`shape`]: Non-negative tensor shapes ([`Shape`](shape::Shape)), partial-order
+//! - [`shape`]: Non-negative tensor shapes ([`Shape`]), partial-order
 //!   compatibility and lattice operations ([`Compatible`](shape::Compatible),
 //!   [`CommonRefinement`](shape::CommonRefinement), [`CommonCoarsening`](shape::CommonCoarsening)),
 //!   colexicographical coordinate-index conversions ([`crd2idx`](shape::crd2idx),
 //!   [`idx2crd`](shape::idx2crd)), bounds checks ([`in_bounds`](shape::in_bounds)), and
 //!   iteration ([`coordinates`](shape::coordinates)).
-//! - [`stride`]: Congruent integer/basis strides ([`Stride`](stride::Stride),
+//! - [`stride`]: Congruent integer, F2, and basis strides ([`Stride`],
 //!   [`StrideScalar`](stride::StrideScalar)), leaf scaling and accumulation
 //!   ([`StrideMul`](stride::StrideMul), [`Accumulate`](stride::Accumulate),
 //!   [`ScaleStride`](stride::ScaleStride)), [`inner_product`](stride::inner_product),
 //!   [`prefix_product`](stride::prefix_product), and codomain analysis
 //!   ([`CodomainProfile`](stride::CodomainProfile), [`coshape`](stride::coshape)).
-//! - [`layout`]: Hierarchical [`Layout`](layout::Layout) mapping coordinates to offsets,
+//! - [`layout`]: Hierarchical [`Layout`] mapping coordinates to offsets,
 //!   mode indexing/slicing, tiler conversion ([`tiler_to_layout`](layout::tiler_to_layout)),
 //!   ordered compact layouts ([`make_ordered_layout`](layout::make_ordered_layout),
 //!   [`make_layout_like`](layout::make_layout_like)), rational element recasting
 //!   ([`recast`](layout::recast())), and [`make_layout!`].
-//! - [`algebra`]: Layout algebra transformations including [`coalesce`](algebra::coalesce()),
+//! - [`algebra`] and [`mod@swizzle`]: Layout algebra transformations including [`coalesce`](algebra::coalesce()),
 //!   [`nullspace`](algebra::nullspace()), [`composition`](algebra::composition()),
 //!   [`complement`](algebra::complement()), [`right_inverse`](algebra::right_inverse),
 //!   [`left_inverse`](algebra::left_inverse), [`logical_divide`](algebra::logical_divide()),
 //!   [`zipped_divide`](algebra::zipped_divide), [`logical_product`](algebra::logical_product()),
 //!   [`blocked_product`](algebra::blocked_product), [`raked_product`](algebra::raked_product),
 //!   [`greatest_common_domain`](algebra::greatest_common_domain()), and
-//!   [`layout_add`](algebra::layout_add()).
-//! - [`mod@swizzle`]: Binary-field stride scalar [`F2`](swizzle::F2) ($\mathbb{F}_2\[x\]$ XOR /
-//!   carry-less arithmetic passing through the layout algebra) and bit-field permutation
-//!   functor [`Swizzle`](swizzle::Swizzle) ([`f2!`], [`swizzle!`]).
+//!   [`layout_add`](algebra::layout_add()). [`Swizzle`] applies a
+//!   bit-field XOR permutation to offsets ([`swizzle!`]).
 //! - [`tensor`]: CuTe [`Tensor`](tensor::Tensor) pairing an [`Accessor`](tensor::Accessor)
-//!   with a [`Layout`](layout::Layout), pure `no_std` accessors
+//!   with a [`Layout`], pure `no_std` accessors
 //!   ([`SliceAccessor`](tensor::SliceAccessor), [`CellAccessor`](tensor::CellAccessor),
-//!   [`Ptr`](tensor::Ptr), [`ImplicitAccessor`](tensor::ImplicitAccessor),
+//!   [`ArrayEngine`](tensor::ArrayEngine), [`Ptr`](tensor::Ptr),
+//!   [`ImplicitAccessor`](tensor::ImplicitAccessor),
 //!   [`TransformAccessor`](tensor::TransformAccessor), and
 //!   [`OutOfBoundsAccessor`](tensor::OutOfBoundsAccessor)), coordinate indexing/slicing,
-//!   layout-algebra pass-through, [`identity_tensor`](tensor::identity_tensor),
-//!   [`make_tensor`](tensor::make_tensor), and [`local_tile`](tensor::local_tile).
+//!   layout-algebra pass-through, [`domain_offset`](tensor::domain_offset), partitioning
+//!   ([`inner_partition`](tensor::inner_partition), [`outer_partition`](tensor::outer_partition),
+//!   [`local_tile`](tensor::local_tile), [`local_tile_proj`](tensor::local_tile_proj),
+//!   [`local_partition`](tensor::local_partition),
+//!   [`local_partition_proj`](tensor::local_partition_proj)),
+//!   [`identity_tensor`](tensor::identity_tensor), [`make_tensor`](tensor::make_tensor), and
+//!   owning constructors ([`make_owned_tensor`](tensor::make_owned_tensor),
+//!   [`make_tensor_like`](tensor::make_tensor_like),
+//!   [`make_fragment_like`](tensor::make_fragment_like)).
 //! - [`algorithm`]: CuTe tensor algorithms and layout views including reference
 //!   [`reference::copy`](algorithm::reference::copy) and [`gemm`](algorithm::gemm),
 //!   layout-analyzed [`copy`](algorithm::copy()) and [`copy_plan`](algorithm::copy_plan),
+//!   pure-safe element-wise operations ([`fill`](algorithm::fill), [`clear`](algorithm::clear),
+//!   [`copy_if`](algorithm::copy_if), [`axpby`](algorithm::axpby),
+//!   [`for_each`](algorithm::for_each), [`transform`](algorithm::transform),
+//!   [`transform_into`](algorithm::transform_into),
+//!   [`transform_zip`](algorithm::transform_zip)),
+//!   Copy/MMA atoms and thread–value tilings ([`algorithm::atom`],
+//!   [`copy_with`](algorithm::copy_with), [`copy_if_with`](algorithm::copy_if_with),
+//!   [`gemm_mma`](algorithm::gemm_mma), [`gemm_fma`](algorithm::gemm_fma)),
 //!   named mode rearrangement [`einfold`](algorithm::einfold()) ([`einfold!`]),
 //!   explicit binary tensor contraction [`einsum`](algorithm::einsum()) ([`einsum!`]),
 //!   and N-D convolution views [`im2col`](algorithm::im2col()),
@@ -63,11 +80,15 @@
 //!
 //! # Main Root Interfaces
 //!
-//! - [`NoodleCuteError`]: Error enum for integer overflow, division by zero, and
-//!   out-of-range conversions.
-//! - [`Result<T>`]: Crate-wide `Result` alias using [`NoodleCuteError`].
-//! - [`NoodleCuteResult`]: `const`-capable `.v()` helper that unwraps `Ok` or panics
-//!   with the error message on `Err`.
+//! - [`StaticValue`] and [`static_value`]: Zero-cost compile-time constant instantiation
+//!   for strictly static types (`Int<N>`, `F2<Int<N>>`, tuples, canonical basis values,
+//!   layouts, and swizzles), never implemented for runtime `int`.
+//!
+//! Host libraries validate their own descriptors and convert
+//! them to [`Layout`] before dispatch. Device code consumes that
+//! layout directly. Algebraic coordinates, extents, strides and relative offsets
+//! share the signed [`int`] / [`Int<N>`](integer::Int) algebra.
+//! Row-major indices, flattened leaf positions, page counts and swizzle mask inputs use [`uint`](integer::uint).
 //!
 //! # Examples
 //!
@@ -102,7 +123,6 @@
     const_ops,
     const_cmp,
     const_option_ops,
-    const_try,
     unboxed_closures,
     fn_traits
 )]
@@ -110,7 +130,9 @@
 
 pub mod algebra;
 pub mod algorithm;
+pub mod array;
 pub mod basis;
+pub mod f2;
 pub mod integer;
 pub mod layout;
 pub mod shape;
@@ -120,56 +142,155 @@ pub mod swizzle;
 pub mod tensor;
 pub mod tuple;
 
-/// Errors that can occur during integer arithmetic and conversion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoodleCuteError {
-    /// An arithmetic operation produced a value outside the representable [`int`](integer::int) range.
-    ArithmeticOverflow,
-    /// Division or remainder was attempted with a zero divisor.
-    DivisionByZero,
-    /// Negating or taking the absolute value of `int::MIN` (`i32::MIN`) would overflow.
-    SignedMinValueOverflow,
-    /// An unsigned value cannot be represented by the signed [`int`](integer::int) type.
-    UnsignedToSignedOutOfRange,
+/// A compile-time boolean true type.
+pub struct True;
+
+/// A value fully determined by its type.
+///
+/// Implemented only for zero-sized compile-time constant types (never for runtime
+/// [`int`] or dynamic wrappers), providing both a strict compile-time
+/// staticness bound and zero-cost constant instantiation from type aliases or
+/// associated types.
+///
+/// # Examples
+///
+/// ```
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{
+///     StaticValue, int_tuple,
+///     integer::Int,
+///     layout::Layout,
+///     static_value,
+///     tuple::{Nil, Til},
+/// };
+///
+/// type StaticTile = Layout<
+///     Til<Int<4>, Til<Int<8>, Nil>>,
+///     Til<Int<1>, Til<Int<4>, Nil>>,
+/// >;
+/// const TILE: StaticTile = StaticTile::VALUE;
+/// assert_eq!(
+///     TILE,
+///     Layout::new(int_tuple![Int::<4>, Int::<8>], int_tuple![Int::<1>, Int::<4>])
+/// );
+/// assert_eq!(static_value::<Int<7>>(), Int::<7>);
+/// ```
+///
+/// Dynamic [`int`] values never implement `StaticValue`:
+///
+/// ```compile_fail,E0277
+/// # #![feature(const_trait_impl)]
+/// use noodle_cute::StaticValue;
+/// let _ = <i32 as StaticValue>::VALUE;
+/// ```
+///
+/// Invalid static layouts and swizzles cannot be instantiated via `StaticValue`:
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{StaticValue, integer::Int, layout::Layout};
+/// let _ = <Layout<Int<-1>, Int<1>> as StaticValue>::VALUE;
+/// ```
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{StaticValue, swizzle::StaticSwizzle};
+/// let _ = <StaticSwizzle<3, 0, -2> as StaticValue>::VALUE;
+/// ```
+///
+/// Negative `F2` values and non-canonical (unsorted) `BasisCombination` types are also rejected:
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{StaticValue, f2::StaticF2};
+/// let _ = <StaticF2<-1> as StaticValue>::VALUE;
+/// ```
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::{
+///     StaticValue,
+///     basis::{Basis, BasisCombination},
+///     mode,
+///     tuple::{Nil, Til},
+/// };
+/// type Unsorted = BasisCombination<Til<Basis<mode![1]>, Til<Basis<mode![0]>, Nil>>>;
+/// let _ = <Unsorted as StaticValue>::VALUE;
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "type `{Self}` does not determine a constant value",
+    label = "runtime values cannot be read through StaticValue",
+    note = "use static Int<N> leaves for type-determined constants; dynamic `int` values cannot implement StaticValue"
+)]
+pub const trait StaticValue: Copy {
+    /// The unique constant value encoded by `Self`.
+    const VALUE: Self;
 }
 
-impl NoodleCuteError {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::ArithmeticOverflow => "integer arithmetic overflow",
-            Self::DivisionByZero => "integer division by zero",
-            Self::SignedMinValueOverflow => "cannot negate or take the absolute value of int::MIN",
-            Self::UnsignedToSignedOutOfRange => "unsigned integer is out of range for signed int",
-        }
-    }
+/// Instantiates the unique constant value encoded by a [`StaticValue`] type `T`.
+pub const fn static_value<T: StaticValue>() -> T {
+    T::VALUE
 }
 
-impl core::fmt::Display for NoodleCuteError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
-    }
+use basis::{BasisCoeff, BasisCombination, BasisPath, BasisTerm, CanonicalBasisTuple};
+use f2::{F2, ValidF2Value};
+use integer::{IS_NON_NEG, Int, int};
+use layout::Layout;
+use shape::Shape;
+use stride::Stride;
+use swizzle::{SWIZZLE_VALID, Swizzle, ValidSwizzle};
+use tuple::{Nil, Til, Tuple};
+
+const impl<const N: int> StaticValue for Int<N> {
+    const VALUE: Self = Int;
 }
 
-impl core::error::Error for NoodleCuteError {}
-
-/// Result type alias using [`NoodleCuteError`].
-pub type Result<T> = core::result::Result<T, NoodleCuteError>;
-
-/// Helper trait for unwrapping [`Result`] values in both `const` and runtime contexts.
-pub const trait NoodleCuteResult {
-    /// The unwrapped success value type.
-    type Output;
-
-    /// Returns the `Ok` value, panicking with the error description on `Err`.
-    fn v(self) -> Self::Output;
+const impl<const N: int> StaticValue for F2<Int<N>>
+where
+    True: ValidF2Value<{ IS_NON_NEG::<N> }>,
+{
+    const VALUE: Self = Self(Int);
 }
 
-const impl<T: Copy> NoodleCuteResult for Result<T> {
-    type Output = T;
-    fn v(self) -> Self::Output {
-        match self {
-            Ok(t) => t,
-            Err(e) => panic!("{}", e.as_str()),
-        }
-    }
+const impl StaticValue for Nil {
+    const VALUE: Self = Nil;
+}
+
+const impl StaticValue for core::ops::RangeFull {
+    const VALUE: Self = ..;
+}
+
+const impl<H: StaticValue, T: Tuple + StaticValue> StaticValue for Til<H, T> {
+    const VALUE: Self = Til(H::VALUE, T::VALUE);
+}
+
+const impl<V: BasisCoeff + StaticValue, P: BasisPath> StaticValue for BasisTerm<V, P> {
+    const VALUE: Self = Self::new(V::VALUE);
+}
+
+const impl<T: CanonicalBasisTuple + StaticValue> StaticValue for BasisCombination<T> {
+    const VALUE: Self = Self(T::VALUE);
+}
+
+const impl<S: Shape + StaticValue, D: Stride<S> + StaticValue> StaticValue for Layout<S, D> {
+    const VALUE: Self = Layout {
+        shape: S::VALUE,
+        stride: D::VALUE,
+    };
+}
+
+const impl<const B: int, const M: int, const S: int> StaticValue for Swizzle<Int<B>, Int<M>, Int<S>>
+where
+    True: ValidSwizzle<{ SWIZZLE_VALID::<Int<B>, Int<M>, Int<S>> }>,
+{
+    const VALUE: Self = Self {
+        bits: Int,
+        base: Int,
+        shift: Int,
+    };
 }

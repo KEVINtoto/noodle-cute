@@ -6,12 +6,12 @@
 //!
 //! # Core Types & Submodules
 //!
-//! - **Core types**: [`BasisCoeff`], [`BasisTerm<V, P>`], [`ScaledBasis<V, P>`],
-//!   [`Basis<P>`], [`BasisTuple`], [`BasisCombination<T>`], and canonicalization
-//!   ([`CanonicalBasis`], [`CanonicalBasisTuple`], [`IntoBasisCombination`]).
+//! - **Core types**: [`CoeffAlgebra`], [`BasisCoeff`], [`BasisTerm<V, P>`],
+//!   [`ScaledBasis<V, P>`], [`Basis<P>`], [`BasisTuple`], [`BasisCombination<T>`], and
+//!   canonicalization ([`CanonicalBasis`], [`CanonicalBasisTuple`], [`IntoBasisCombination`]).
 //! - [`mod@path`]: Type-level non-negative paths ([`BasisPath`], [`PathOrdering`], [`ComparePath`]).
-//! - [`mod@ops`]: Arithmetic (`+`, `-`, unary `-`, scalar `*`) merging sorted chains and
-//!   rejecting prefix conflicts at compile time.
+//! - [`mod@ops`]: Arithmetic (`+`, `-`, unary `-`, scalar `*`) for integer and [`F2`]
+//!   coefficients, merging sorted chains and rejecting prefix conflicts at compile time.
 //! - [`mod@cmp`]: Zero-padded equality ([`basis_eq`], [`static_basis_eq`]) and
 //!   colexicographical ordering ([`colex_cmp`], [`static_colex_cmp`]).
 //! - [`mod@index`]: Signed mode indexing ([`Get`], [`BASIS_NORMALIZED_INDEX`]).
@@ -53,6 +53,8 @@ use core::cmp::Ordering;
 use core::fmt::{Display, Formatter};
 use core::marker::{ConstParamTy, PhantomData};
 
+use crate::True;
+use crate::f2::{F2, F2Scalar};
 use crate::integer::{
     Int, Integer, cmp as scalar_cmp, eq as scalar_eq, int, static_cmp, static_cmp_of, static_eq_of,
     static_true,
@@ -79,14 +81,14 @@ pub use repr::*;
 pub enum CoeffAlgebra {
     /// Ordinary signed integers (`int` / [`Int<N>`]).
     Integer,
-    /// Binary polynomial ring over GF(2) ([`F2`](crate::swizzle::F2)).
+    /// Binary polynomial ring over GF(2) ([`F2`]).
     F2,
     /// Any other custom external coefficient ring.
     Other,
 }
 
-/// Coefficient abstraction for basis terms, implemented for all [`Integer`] types
-/// and extensible to algebraic rings such as `F2`.
+/// Coefficient abstraction for basis terms, implemented for all [`Integer`] and [`F2`]
+/// types and extensible to custom external rings.
 pub const trait BasisCoeff: Copy {
     /// `true` iff this coefficient is statically guaranteed to be zero.
     const IS_STATIC_ZERO: bool = false;
@@ -98,6 +100,9 @@ pub const trait BasisCoeff: Copy {
     const STATIC_VALUE: Option<int> = None;
     /// Algebraic ring tag distinguishing integer arithmetic from `F2` and custom rings.
     const ALGEBRA: CoeffAlgebra = CoeffAlgebra::Other;
+    /// The coefficient value when encoded entirely by the type.
+    #[doc(hidden)]
+    const STATIC_COEFF: Option<Self> = None;
     /// Multiplicative identity type in this coefficient's algebra.
     type Unit: [const] BasisCoeff;
 
@@ -129,6 +134,7 @@ const impl<I: [const] Integer> BasisCoeff for I {
     const STATIC_CMP_ZERO: Option<Ordering> = static_cmp_of::<I, Int<0>>();
     const STATIC_VALUE: Option<int> = I::STATIC_VALUE;
     const ALGEBRA: CoeffAlgebra = CoeffAlgebra::Integer;
+    const STATIC_COEFF: Option<Self> = I::STATIC_INSTANCE;
     type Unit = Int<1>;
 
     fn is_zero(&self) -> bool {
@@ -145,6 +151,32 @@ const impl<I: [const] Integer> BasisCoeff for I {
 
     fn algebra_unit() -> Self::Unit {
         Int
+    }
+}
+
+const impl<V: [const] F2Scalar> BasisCoeff for F2<V> {
+    const IS_STATIC_ZERO: bool = static_true(static_eq_of::<V, Int<0>>());
+    const IS_STATIC: bool = V::IS_STATIC;
+    const STATIC_CMP_ZERO: Option<Ordering> = static_cmp_of::<V, Int<0>>();
+    const STATIC_VALUE: Option<int> = V::STATIC_VALUE;
+    const ALGEBRA: CoeffAlgebra = CoeffAlgebra::F2;
+    const STATIC_COEFF: Option<Self> = Self::STATIC_INSTANCE;
+    type Unit = F2<Int<1>>;
+
+    fn is_zero(&self) -> bool {
+        scalar_eq(self.inner(), Int::<0>)
+    }
+
+    fn cmp_zero(&self) -> Ordering {
+        scalar_cmp(self.inner(), Int::<0>)
+    }
+
+    fn static_cmp_zero(&self) -> Option<Ordering> {
+        static_cmp(self.inner(), Int::<0>)
+    }
+
+    fn algebra_unit() -> Self::Unit {
+        F2::new(Int)
     }
 }
 
@@ -176,6 +208,10 @@ const impl<V: BasisCoeff, P: BasisPath> Item for BasisTerm<V, P> {
     const DEPTH: int = 0;
     const LEAVES: int = 1;
     const IS_STATIC: bool = V::IS_STATIC;
+    const STATIC_ITEM: Option<Self> = match V::STATIC_COEFF {
+        Some(v) => Some(Self::new(v)),
+        None => None,
+    };
     type Profile = LeafProfile;
 }
 
@@ -253,7 +289,7 @@ const impl<V: [const] BasisCoeff, P: [const] BasisPath, T: [const] BasisTuple> B
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub struct BasisCombination<T: BasisTuple>(T);
+pub struct BasisCombination<T: BasisTuple>(pub(crate) T);
 
 const impl<L: BasisTuple, R: BasisTuple> PartialEq<BasisCombination<R>> for BasisCombination<L>
 where
@@ -271,6 +307,10 @@ const impl<T: BasisTuple> Item for BasisCombination<T> {
     const DEPTH: int = 0;
     const LEAVES: int = 1;
     const IS_STATIC: bool = T::IS_STATIC;
+    const STATIC_ITEM: Option<Self> = match T::STATIC_ITEM {
+        Some(t) => Some(Self(t)),
+        None => None,
+    };
     type Profile = LeafProfile;
 }
 
@@ -286,7 +326,7 @@ impl<T: BasisTuple> BasisCombination<T> {
         self.0
     }
 
-    /// Copies the mode at index `I` (zero-padded with [`Int<0>`] for positive indices past the largest path).
+    /// Copies the mode at index `I` (zero-padded with [`Int<0>`] for omitted non-negative modes).
     ///
     /// Negative indices below `-(MAX_MODE + 1)` fail at compile time:
     ///
@@ -418,12 +458,12 @@ pub(crate) const ANY_STATIC_ZERO<A: BasisCoeff, B: BasisCoeff>: bool =
 /// Compile-time guard rejecting static-zero terms (`IS_ZERO == false`).
 #[doc(hidden)]
 pub const trait ValidBasisTerm<const IS_ZERO: bool> {}
-const impl ValidBasisTerm<false> for () {}
+const impl ValidBasisTerm<false> for True {}
 
 /// Compile-time guard requiring strict ascending path order (`ORDER == Less`) and non-static-zero coefficient.
 #[doc(hidden)]
 pub const trait ValidBasisOrder<const ORDER: PathOrdering, const IS_ZERO: bool> {}
-const impl ValidBasisOrder<{ PathOrdering::Less }, false> for () {}
+const impl ValidBasisOrder<{ PathOrdering::Less }, false> for True {}
 
 /// Verifies that every term after `PrevPath` is strictly greater in path order and non-static-zero.
 #[doc(hidden)]
@@ -437,82 +477,8 @@ where
     V: [const] BasisCoeff,
     P: [const] BasisPath,
     T: [const] SortedBasisTail<P>,
-    (): [const] ValidBasisOrder<{ PATH_ORDER::<PrevPath, P> }, { COEFF_IS_STATIC_ZERO::<V> }>,
+    True: [const] ValidBasisOrder<{ PATH_ORDER::<PrevPath, P> }, { COEFF_IS_STATIC_ZERO::<V> }>,
 {
-}
-
-/// Marker trait for canonical [`BasisTuple`] chains: strictly sorted unique paths,
-/// no prefix conflicts, and no static zero coefficients.
-pub const trait CanonicalBasisTuple: [const] BasisTuple {}
-
-const impl CanonicalBasisTuple for Nil {}
-
-const impl<V, P, T> CanonicalBasisTuple for Til<BasisTerm<V, P>, T>
-where
-    V: [const] BasisCoeff,
-    P: [const] BasisPath,
-    T: [const] SortedBasisTail<P>,
-    (): [const] ValidBasisTerm<{ COEFF_IS_STATIC_ZERO::<V> }>,
-{
-}
-
-/// Prepends `BasisTerm<V, P>` onto `Self` when `OMIT = false`, or drops static zeros when `OMIT = true`.
-#[doc(hidden)]
-pub const trait EmitBasisTerm<V: [const] BasisCoeff, P: [const] BasisPath, const OMIT: bool>:
-    [const] BasisTuple
-{
-    type Output: [const] BasisTuple;
-    fn emit(self, value: V) -> Self::Output;
-}
-
-const impl<T: [const] BasisTuple, V: [const] BasisCoeff, P: [const] BasisPath>
-    EmitBasisTerm<V, P, true> for T
-{
-    type Output = T;
-    fn emit(self, _: V) -> Self::Output {
-        self
-    }
-}
-
-const impl<T: [const] BasisTuple, V: [const] BasisCoeff, P: [const] BasisPath>
-    EmitBasisTerm<V, P, false> for T
-{
-    type Output = Til<BasisTerm<V, P>, T>;
-    fn emit(self, value: V) -> Self::Output {
-        Til(BasisTerm::new(value), self)
-    }
-}
-
-/// Converts basis terms, combinations, or static zero [`Int<0>`] into a normalized [`BasisTuple`].
-pub const trait IntoBasisCombination: Copy {
-    /// Zero-stripped, path-sorted [`BasisTuple`] chain.
-    type Terms: [const] BasisTuple;
-    /// Extracts the normalized [`BasisTuple`] terms.
-    fn into_basis_terms(self) -> Self::Terms;
-}
-
-const impl<V: [const] BasisCoeff, P: [const] BasisPath> IntoBasisCombination for BasisTerm<V, P>
-where
-    Nil: [const] EmitBasisTerm<V, P, { COEFF_IS_STATIC_ZERO::<V> }>,
-{
-    type Terms = <Nil as EmitBasisTerm<V, P, { COEFF_IS_STATIC_ZERO::<V> }>>::Output;
-    fn into_basis_terms(self) -> Self::Terms {
-        Nil.emit(self.value)
-    }
-}
-
-const impl<T: [const] BasisTuple> IntoBasisCombination for BasisCombination<T> {
-    type Terms = T;
-    fn into_basis_terms(self) -> Self::Terms {
-        self.0
-    }
-}
-
-const impl IntoBasisCombination for Int<0> {
-    type Terms = Nil;
-    fn into_basis_terms(self) -> Self::Terms {
-        Nil
-    }
 }
 
 /// Normalizes a [`BasisTuple`] chain into its canonical user-facing representation:
@@ -571,6 +537,88 @@ where
     type Output = BasisCombination<Self>;
     fn canonical_basis(self) -> Self::Output {
         BasisCombination(self)
+    }
+}
+
+/// Marker trait for canonical [`BasisTuple`] chains: strictly sorted unique paths,
+/// no prefix conflicts, and no static zero coefficients.
+pub const trait CanonicalBasisTuple: [const] BasisTuple {}
+
+const impl CanonicalBasisTuple for Nil {}
+
+const impl<V, P, T> CanonicalBasisTuple for Til<BasisTerm<V, P>, T>
+where
+    V: [const] BasisCoeff,
+    P: [const] BasisPath,
+    T: [const] SortedBasisTail<P>,
+    True: [const] ValidBasisTerm<{ COEFF_IS_STATIC_ZERO::<V> }>,
+{
+}
+
+/// Prepends `BasisTerm<V, P>` onto `Self` when `OMIT = false`, or drops static zeros when `OMIT = true`.
+#[doc(hidden)]
+pub const trait EmitBasisTerm<V: [const] BasisCoeff, P: [const] BasisPath, const OMIT: bool>:
+    [const] BasisTuple
+{
+    type Output: [const] BasisTuple;
+    fn emit(self, value: V) -> Self::Output;
+}
+
+const impl<T: [const] BasisTuple, V: [const] BasisCoeff, P: [const] BasisPath>
+    EmitBasisTerm<V, P, true> for T
+{
+    type Output = T;
+    fn emit(self, _: V) -> Self::Output {
+        self
+    }
+}
+
+const impl<T: [const] BasisTuple, V: [const] BasisCoeff, P: [const] BasisPath>
+    EmitBasisTerm<V, P, false> for T
+{
+    type Output = Til<BasisTerm<V, P>, T>;
+    fn emit(self, value: V) -> Self::Output {
+        Til(BasisTerm::new(value), self)
+    }
+}
+
+/// Converts basis terms, combinations, or static zeros [`Int<0>`] and [`F2<Int<0>>`]
+/// into a normalized [`BasisTuple`].
+pub const trait IntoBasisCombination: Copy {
+    /// Zero-stripped, path-sorted [`BasisTuple`] chain.
+    type Terms: [const] BasisTuple;
+    /// Extracts the normalized [`BasisTuple`] terms.
+    fn into_basis_terms(self) -> Self::Terms;
+}
+
+const impl<V: [const] BasisCoeff, P: [const] BasisPath> IntoBasisCombination for BasisTerm<V, P>
+where
+    Nil: [const] EmitBasisTerm<V, P, { COEFF_IS_STATIC_ZERO::<V> }>,
+{
+    type Terms = <Nil as EmitBasisTerm<V, P, { COEFF_IS_STATIC_ZERO::<V> }>>::Output;
+    fn into_basis_terms(self) -> Self::Terms {
+        Nil.emit(self.value)
+    }
+}
+
+const impl<T: [const] BasisTuple> IntoBasisCombination for BasisCombination<T> {
+    type Terms = T;
+    fn into_basis_terms(self) -> Self::Terms {
+        self.0
+    }
+}
+
+const impl IntoBasisCombination for Int<0> {
+    type Terms = Nil;
+    fn into_basis_terms(self) -> Self::Terms {
+        Nil
+    }
+}
+
+const impl IntoBasisCombination for F2<Int<0>> {
+    type Terms = Nil;
+    fn into_basis_terms(self) -> Nil {
+        Nil
     }
 }
 

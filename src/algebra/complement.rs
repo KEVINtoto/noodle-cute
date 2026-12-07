@@ -40,6 +40,9 @@
 //!
 //! # Notes
 //!
+//! Strides must use integer or single-term [`BasisTerm`](crate::basis::BasisTerm) arithmetic;
+//! [`F2`](crate::f2::F2) strides and multi-term basis combinations fail at compile time.
+//!
 //! Non-injective static layouts are rejected at compile time:
 //!
 //! ```compile_fail,E0277
@@ -137,11 +140,12 @@
 
 use core::marker::ConstParamTy;
 
+use crate::True;
 use crate::basis::{
     Basis, BasisPath, ComparePath, MakeBasisLikeOutput, MakeBasisLikeTopProfile, ModeEnd,
     PathOrdering, make_basis_like,
 };
-use crate::integer::{IS_NON_NEG, Int, Integer, ceil_div, div, int, mul};
+use crate::integer::{IS_NON_NEG, Int, Integer, ceil_div, div, int, mul, mul_maybe_overflows};
 use crate::layout::{Coprofile, Layout, Tiler, tiler_to_layout};
 use crate::shape::{Shape, ShapeScalar, ValidShapeExtent};
 use crate::stride::{PrefixProduct, ScaleStride, Stride, StrideScalar, prefix_product_with};
@@ -457,7 +461,7 @@ const fn fold_action<S: ShapeScalar, D: Integer, CurrD: ShapeScalar>() -> FoldAc
             let gap = div(d, c);
             match S::STATIC_VALUE {
                 Some(s) => {
-                    if s <= 0 || d.checked_mul(s).is_none() {
+                    if s <= 0 || mul_maybe_overflows(d, s).is_none() {
                         return FoldAction::Invalid;
                     }
                     if gap == 1 {
@@ -482,7 +486,7 @@ const fn fold_action<S: ShapeScalar, D: Integer, CurrD: ShapeScalar>() -> FoldAc
                 return FoldAction::Invalid;
             }
             if let (Some(d), Some(s)) = (D::STATIC_VALUE, S::STATIC_VALUE)
-                && (s <= 0 || d.checked_mul(s).is_none())
+                && (s <= 0 || mul_maybe_overflows(d, s).is_none())
             {
                 return FoldAction::Invalid;
             }
@@ -554,7 +558,7 @@ where
     S: ShapeScalar,
     D: Integer,
     CurrD: ShapeScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_D::<D, S> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_D::<D, S> }> }>,
     Rest: FlatTuple + [const] ComplementFold<Int<{ STATIC_NEXT_D::<D, S> }>>,
 {
     type Shape = <Rest as ComplementFold<Int<{ STATIC_NEXT_D::<D, S> }>>>::Shape;
@@ -571,8 +575,8 @@ where
     S: ShapeScalar,
     D: Integer,
     CurrD: [const] ShapeScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_D::<D, S> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GAP::<D, CurrD> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_NEXT_D::<D, S> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GAP::<D, CurrD> }> }>,
     Rest: FlatTuple + [const] ComplementFold<Int<{ STATIC_NEXT_D::<D, S> }>>,
     Layout<
         <Rest as ComplementFold<Int<{ STATIC_NEXT_D::<D, S> }>>>::Shape,
@@ -619,7 +623,7 @@ where
     S: [const] ShapeScalar,
     D: [const] Integer,
     CurrD: [const] ShapeScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GAP::<D, CurrD> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_GAP::<D, CurrD> }> }>,
     Rest: FlatTuple + [const] ComplementFold<int>,
     Layout<<Rest as ComplementFold<int>>::Shape, <Rest as ComplementFold<int>>::Stride>:
         [const] PrependComplementMode<Int<{ STATIC_GAP::<D, CurrD> }>, CurrD>,
@@ -933,8 +937,8 @@ const impl<S, TS, SizeC> ExtendShapeStep<SizeC, { CeilStepAction::StaticBoth }> 
 where
     S: ShapeScalar,
     SizeC: ShapeScalar,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_CEIL_DIV::<S, SizeC> }> }>,
-    (): [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_CEIL_DIV::<SizeC, S> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_CEIL_DIV::<S, SizeC> }> }>,
+    True: [const] ValidShapeExtent<{ IS_NON_NEG::<{ STATIC_CEIL_DIV::<SizeC, S> }> }>,
     TS: FlatTuple + [const] ExtendShapeLoop<Int<{ STATIC_CEIL_DIV::<SizeC, S> }>>,
 {
     type Output = Til<
@@ -1290,6 +1294,19 @@ impl<S, D> Layout<S, D> {
 }
 
 /// Computes the minimal complement layout of a [`Layout`] or [`Tiler`].
+///
+/// Strides must use integer arithmetic. [`F2`](crate::f2::F2) strides fail at compile time.
+///
+/// ```compile_fail,E0277
+/// # #![feature(min_generic_const_args, generic_const_args, macroless_generic_const_args, generic_const_items, const_trait_impl)]
+/// # #![allow(incomplete_features)]
+/// use noodle_cute::algebra::complement;
+/// use noodle_cute::f2::f2;
+/// use noodle_cute::integer::Int;
+/// use noodle_cute::layout::Layout;
+///
+/// let _ = complement(Layout::new(Int::<4>, f2(Int::<2>)));
+/// ```
 pub const fn complement<A: [const] Complement>(a: A) -> A::Output {
     a.complement()
 }
